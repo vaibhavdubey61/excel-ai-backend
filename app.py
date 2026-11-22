@@ -58,7 +58,9 @@ PINECONE_KEY = os.getenv("PINECONE_API_KEY", "")
 PINECONE_HOST = os.getenv("PINECONE_INDEX_HOST", PINECONE_INDEX_HOST)
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///data/app.db")
-MIN_SCORE = float(os.getenv("MIN_SCORE", "0.62"))
+MIN_SCORE = float(os.getenv("MIN_SCORE", "0.48"))
+PINECONE_TOP_K = int(os.getenv("PINECONE_TOP_K", "18"))
+RERANK_TOP_K = int(os.getenv("RERANK_TOP_K", "6"))
 
 env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 if os.path.exists(env_path):
@@ -78,6 +80,10 @@ if os.path.exists(env_path):
                     DATABASE_URL = line.split("=", 1)[1].strip().strip('"').strip("'")
                 elif line.startswith("MIN_SCORE="):
                     MIN_SCORE = float(line.split("=", 1)[1].strip().strip('"').strip("'"))
+                elif line.startswith("PINECONE_TOP_K="):
+                    PINECONE_TOP_K = int(line.split("=", 1)[1].strip().strip('"').strip("'"))
+                elif line.startswith("RERANK_TOP_K="):
+                    RERANK_TOP_K = int(line.split("=", 1)[1].strip().strip('"').strip("'"))
     except Exception:
         pass
 
@@ -185,9 +191,10 @@ async def chat_endpoint(
     level: Optional[str] = Form("Inter"),
     history: Optional[str] = Form("[]"),
     session_id: Optional[str] = Form(None),
-    stream: Optional[str] = Form(None)
+    stream: Optional[str] = Form(None),
+    debug: Optional[str] = Form(None)
 ):
-    """Unified endpoint: queries Pinecone Cloud Vector DB with Cross-Encoder reranking, supporting real-time SSE streaming."""
+    """Unified endpoint: queries Pinecone Cloud Vector DB with Cross-Encoder reranking, supporting real-time SSE streaming and debug observability."""
     # Distributed Redis Rate Limiting (30 requests/minute per client IP or API key, fail-open)
     await rate_limiter.check(request, limit=30, window_seconds=60)
 
@@ -196,6 +203,12 @@ async def chat_endpoint(
     l_norm = syllabus.normalize_level(c_norm, level or "Inter")
     if not syllabus.is_valid_course_level(c_norm, l_norm):
         raise HTTPException(status_code=400, detail=f"Invalid course/level: {course} {level}")
+
+    # Check debug flag from Form or Query params
+    is_debug = (
+        (debug or "").strip().lower() in ("true", "1", "yes")
+        or request.query_params.get("debug", "").strip().lower() in ("true", "1", "yes")
+    )
 
     # Parse conversation history (last 6 turns)
     parsed_history: List[Dict[str, str]] = []
@@ -357,7 +370,7 @@ async def chat_endpoint(
             if search_query:
                 try:
                     raw_chunks = await asyncio.wait_for(
-                        cloud_store.query(search_query, namespace=ns, top_k=5),
+                        cloud_store.query(search_query, namespace=ns, top_k=PINECONE_TOP_K),
                         timeout=6.0
                     )
                     candidate_chunks = list(raw_chunks)
@@ -367,7 +380,7 @@ async def chat_endpoint(
 
                 if not candidate_chunks:
                     try:
-                        local_results = local_rag.search(search_query, top_k=5)
+                        local_results = local_rag.search(search_query, top_k=PINECONE_TOP_K)
                         for lr in local_results:
                             if lr.get("relevance_score", 0.0) >= 0.12:
                                 candidate_chunks.append({
@@ -383,17 +396,16 @@ async def chat_endpoint(
                         logger.warning("Local RAG notice", error=str(l_err))
 
                 if candidate_chunks:
-                    # Pass-through reranker: sorts by score, applies MIN_SCORE filter, returns top-k.
                     try:
                         stream_chunks = await reranker.rerank(
                             query=search_query,
                             chunks=candidate_chunks,
-                            top_k=4,
+                            top_k=RERANK_TOP_K,
                             min_score=MIN_SCORE
                         )
                     except Exception as r_err:
                         logger.warning("Reranker warning", error=str(r_err))
-                        stream_chunks = [c for c in candidate_chunks if c.get("score", 0.0) >= MIN_SCORE][:4]
+                        stream_chunks = [c for c in candidate_chunks if c.get("score", 0.0) >= MIN_SCORE][:RERANK_TOP_K]
 
             if stream_chunks:
                 yield f"data: {json.dumps({'event': 'status', 'message': f'Found {len(stream_chunks)} relevant excerpts. Formulating answer...'})}\n\n"
@@ -420,6 +432,29 @@ async def chat_endpoint(
             full_reply = "".join(collected_tokens)
             cleaned = clean_student_reply(full_reply)
             top_score = max([c.get("score", 0.0) for c in stream_chunks], default=0.0)
+            retrieval_mode = "material" if stream_chunks else "general"
+
+            if is_debug:
+                debug_info = {
+                    "retrieval_mode": retrieval_mode,
+                    "source": "material" if stream_chunks else "general",
+                    "top_score": top_score,
+                    "reranked": bool(reranker.is_available() and len(candidate_chunks) > 0),
+                    "chunks_count": len(stream_chunks),
+                    "chunks": [
+                        {
+                            "id": c.get("id"),
+                            "doc_name": c.get("doc_name"),
+                            "section": c.get("section"),
+                            "subject": c.get("subject"),
+                            "dense_score": float(c.get("score", 0.0)),
+                            "rerank_score": float(c.get("rerank_score", c.get("score", 0.0))),
+                            "snippet": (c.get("content") or c.get("text") or "")[:300]
+                        }
+                        for c in stream_chunks
+                    ]
+                }
+                yield f"data: {json.dumps({'event': 'debug', 'debug': debug_info})}\n\n"
 
             # 4. Final completion event
             yield f"data: {json.dumps({'event': 'done', 'reply': cleaned})}\n\n"
@@ -427,6 +462,16 @@ async def chat_endpoint(
             # 5. Background log interaction
             try:
                 resp_time = round(time.time() - start_t, 3)
+                retrieved_chunks_json = json.dumps([
+                    {
+                        "id": c.get("id"),
+                        "doc_name": c.get("doc_name"),
+                        "section": c.get("section"),
+                        "dense_score": float(c.get("score", 0.0)),
+                        "rerank_score": float(c.get("rerank_score", c.get("score", 0.0)))
+                    }
+                    for c in stream_chunks
+                ]) if stream_chunks else ""
                 db.log_chat_interaction(
                     timestamp=datetime.now().isoformat(),
                     course=c_norm,
@@ -437,7 +482,10 @@ async def chat_endpoint(
                     top_score=top_score,
                     retrieval_ok=retrieval_ok,
                     model_used=ai.last_model_used,
-                    response_time_ms=int(resp_time * 1000)
+                    response_time_ms=int(resp_time * 1000),
+                    retrieved_chunks=retrieved_chunks_json,
+                    reranked=1 if any(c.get("reranked") for c in stream_chunks) else 0,
+                    retrieval_mode=retrieval_mode
                 )
             except Exception as log_err:
                 logger.warning("Chat log warning", error=str(log_err))
@@ -462,7 +510,7 @@ async def chat_endpoint(
     if search_query:
         try:
             raw_chunks = await asyncio.wait_for(
-                cloud_store.query(search_query, namespace=ns, top_k=5),
+                cloud_store.query(search_query, namespace=ns, top_k=PINECONE_TOP_K),
                 timeout=6.0
             )
             candidate_chunks = list(raw_chunks)
@@ -472,7 +520,7 @@ async def chat_endpoint(
 
         if not candidate_chunks:
             try:
-                local_results = local_rag.search(search_query, top_k=5)
+                local_results = local_rag.search(search_query, top_k=PINECONE_TOP_K)
                 for lr in local_results:
                     if lr.get("relevance_score", 0.0) >= 0.12:
                         candidate_chunks.append({
@@ -488,17 +536,16 @@ async def chat_endpoint(
                 logger.warning("Local RAG notice", error=str(l_err))
 
         if candidate_chunks:
-            # Pass-through reranker: sorts by score, applies MIN_SCORE filter, returns top-k.
             try:
                 chunks = await reranker.rerank(
                     query=search_query,
                     chunks=candidate_chunks,
-                    top_k=4,
+                    top_k=RERANK_TOP_K,
                     min_score=MIN_SCORE
                 )
             except Exception as r_err:
-                logger.warning("Score-sort reranking warning", error=str(r_err))
-                chunks = [c for c in candidate_chunks if c.get("score", 0.0) >= MIN_SCORE][:4]
+                logger.warning("Reranker warning", error=str(r_err))
+                chunks = [c for c in candidate_chunks if c.get("score", 0.0) >= MIN_SCORE][:RERANK_TOP_K]
 
     try:
         res = await ai.get_response(
@@ -518,10 +565,23 @@ async def chat_endpoint(
         )
 
     resp_time = round(time.time() - start_t, 3)
+    top_score = max([c.get("score", 0.0) for c in chunks], default=0.0)
+    retrieval_mode = res.get("source", "material" if chunks else "general")
 
     try:
         resp_time_ms = int(resp_time * 1000)
         answer_preview = res.get("reply", "")[:200]
+        retrieved_chunks_json = json.dumps([
+            {
+                "id": c.get("id"),
+                "doc_name": c.get("doc_name"),
+                "section": c.get("section"),
+                "dense_score": float(c.get("score", 0.0)),
+                "rerank_score": float(c.get("rerank_score", c.get("score", 0.0)))
+            }
+            for c in chunks
+        ]) if chunks else ""
+
         db.log_chat_interaction(
             timestamp=datetime.now().isoformat(),
             course=c_norm,
@@ -529,15 +589,42 @@ async def chat_endpoint(
             question=user_text or search_query,
             answer_preview=answer_preview,
             source=res.get("source", "general"),
-            top_score=res.get("top_score", 0.0),
+            top_score=res.get("top_score", top_score),
             retrieval_ok=retrieval_ok,
             model_used=res.get("model_used", ""),
-            response_time_ms=resp_time_ms
+            response_time_ms=resp_time_ms,
+            retrieved_chunks=retrieved_chunks_json,
+            reranked=1 if any(c.get("reranked") for c in chunks) else 0,
+            retrieval_mode=retrieval_mode
         )
     except Exception as log_err:
         logger.warning("Chat log warning", error=str(log_err))
 
-    return {"reply": clean_student_reply(res["reply"])}
+    cleaned_reply = clean_student_reply(res["reply"])
+    response_payload = {"reply": cleaned_reply}
+
+    if is_debug:
+        response_payload["debug"] = {
+            "retrieval_mode": retrieval_mode,
+            "source": res.get("source", "general"),
+            "top_score": float(res.get("top_score", top_score)),
+            "reranked": bool(reranker.is_available() and len(candidate_chunks) > 0),
+            "chunks_count": len(chunks),
+            "chunks": [
+                {
+                    "id": c.get("id"),
+                    "doc_name": c.get("doc_name"),
+                    "section": c.get("section"),
+                    "subject": c.get("subject"),
+                    "dense_score": float(c.get("score", 0.0)),
+                    "rerank_score": float(c.get("rerank_score", c.get("score", 0.0))),
+                    "snippet": (c.get("content") or c.get("text") or "")[:300]
+                }
+                for c in chunks
+            ]
+        }
+
+    return response_payload
 
 
 class MCQGenerateRequest(BaseModel):

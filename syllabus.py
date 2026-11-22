@@ -2,6 +2,7 @@
 Syllabus configuration and namespace resolution for CA, CS, and CMA exams.
 NOTE: The owner must verify these against the current ICAI, ICSI, and ICMAI scheme.
 """
+import os
 from typing import Dict, List, Optional, Tuple
 
 SYLLABUS: Dict[str, Dict[str, List[str]]] = {
@@ -106,13 +107,16 @@ def normalize_level(course: str, level: str) -> str:
 
 def namespace(course: str, level: str) -> str:
     """
-    Returns normalized Pinecone vector store namespace.
+    Returns normalized Pinecone vector store namespace, respecting PINECONE_NAMESPACE override if set.
     Examples:
         namespace('CA', 'Foundation') -> 'ca-foundation'
         namespace('CA', 'Inter') -> 'ca-inter'
         namespace('CA', 'Final') -> 'ca-final'
         namespace('CS', 'Executive') -> 'cs-executive'
     """
+    override = os.getenv("PINECONE_NAMESPACE", "").strip()
+    if override:
+        return override
     c_clean = (course or "").strip().lower().replace("_", "-").replace(" ", "-")
     l_clean = (level or "").strip().lower().replace("_", "-").replace(" ", "-")
     return f"{c_clean}-{l_clean}"

@@ -12,6 +12,7 @@ excel-ai-mobile/.expo/
 data/*.db
 *app_staging.db*
 eval_baseline.json
+eval_*.json
 *.exe
 *.apk
 *.zip

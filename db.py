@@ -5,8 +5,12 @@ from typing import List, Dict, Any, Optional
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///data/app.db")
 
 def get_db_path() -> str:
-    if DATABASE_URL.startswith("sqlite:///"):
-        return DATABASE_URL.replace("sqlite:///", "")
+    db_path = os.getenv("DB_PATH", "").strip()
+    if db_path:
+        return db_path
+    cur_url = os.getenv("DATABASE_URL", DATABASE_URL)
+    if cur_url.startswith("sqlite:///"):
+        return cur_url.replace("sqlite:///", "")
     return "data/app.db"
 
 def get_connection() -> sqlite3.Connection:
@@ -50,7 +54,7 @@ def init_db():
             )
         """)
 
-        # Migration: ensure answer_preview and response_time_ms exist if table pre-existed
+        # Migration: ensure additive columns exist if table pre-existed
         cur = conn.cursor()
         cur.execute("PRAGMA table_info(chat_log)")
         cols = [c[1] for c in cur.fetchall()]
@@ -58,6 +62,12 @@ def init_db():
             conn.execute("ALTER TABLE chat_log ADD COLUMN answer_preview TEXT DEFAULT ''")
         if "response_time_ms" not in cols:
             conn.execute("ALTER TABLE chat_log ADD COLUMN response_time_ms INTEGER DEFAULT 0")
+        if "retrieved_chunks" not in cols:
+            conn.execute("ALTER TABLE chat_log ADD COLUMN retrieved_chunks TEXT DEFAULT ''")
+        if "reranked" not in cols:
+            conn.execute("ALTER TABLE chat_log ADD COLUMN reranked INTEGER DEFAULT 0")
+        if "retrieval_mode" not in cols:
+            conn.execute("ALTER TABLE chat_log ADD COLUMN retrieval_mode TEXT DEFAULT 'material'")
         conn.commit()
 
     # One-time migration from cloud_catalog.json if materials table is empty
@@ -130,17 +140,19 @@ def log_chat_interaction(
     top_score: Optional[float],
     retrieval_ok: bool,
     model_used: str,
-    response_time_ms: int
+    response_time_ms: int,
+    retrieved_chunks: Optional[str] = "",
+    reranked: int = 0,
+    retrieval_mode: Optional[str] = "material"
 ):
     """Logs question, answer preview, and retrieval metadata for admin insights."""
     with get_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("""
-            INSERT INTO chat_log (
-                timestamp, course, level, question, answer_preview, source, top_score, retrieval_ok, model_used, response_time_ms
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
+        cursor.execute("PRAGMA table_info(chat_log)")
+        cols = [c[1] for c in cursor.fetchall()]
+
+        col_names = ["timestamp", "course", "level", "question", "answer_preview", "source", "top_score", "retrieval_ok", "model_used", "response_time_ms"]
+        vals = [
             timestamp,
             course,
             level,
@@ -151,7 +163,21 @@ def log_chat_interaction(
             1 if retrieval_ok else 0,
             model_used,
             int(response_time_ms)
-        ))
+        ]
+
+        if "retrieved_chunks" in cols:
+            col_names.append("retrieved_chunks")
+            vals.append(str(retrieved_chunks or ""))
+        if "reranked" in cols:
+            col_names.append("reranked")
+            vals.append(int(reranked or 0))
+        if "retrieval_mode" in cols:
+            col_names.append("retrieval_mode")
+            vals.append(str(retrieval_mode or source or "material"))
+
+        placeholders = ", ".join(["?"] * len(col_names))
+        sql = f"INSERT INTO chat_log ({', '.join(col_names)}) VALUES ({placeholders})"
+        cursor.execute(sql, tuple(vals))
         conn.commit()
 
 

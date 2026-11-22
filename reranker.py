@@ -1,111 +1,206 @@
 """
-reranker.py  —  Lightweight Score-Based Reranker (Pass-Through)
-================================================================
-The local Cross-Encoder model (sentence-transformers / PyTorch) was removed because
-it required ~500 MB of RAM and caused OOM crashes on 512 MB Render containers.
+reranker.py — Multi-Provider Reranker for CA AI Coach
+======================================================
+Supports:
+  1. 'local' (Default): Ultra-lightweight CPU ONNX reranker via FlashRank (TinyBERT/MiniLM, ~4MB, zero paid API).
+  2. 'cohere': Cloud reranking via Cohere Rerank API (requires COHERE_API_KEY).
+  3. 'jina': Cloud reranking via Jina Reranker API (requires JINA_API_KEY).
+  4. 'score-passthrough' / fallback: Pure score-based truncation if reranking is disabled or unavailable.
 
-FUTURE UPGRADE PATH:
-  Replace this shim with an async call to an external reranking API, e.g.:
-  - Jina Reranker API  : https://jina.ai/reranker/
-  - Cohere Rerank API  : https://docs.cohere.com/reference/rerank
-  Both are pay-per-call, have no cold-start RAM cost, and require only `httpx`.
-
-Current behaviour:
-  Chunks from Pinecone / TF-IDF already arrive sorted by cosine-similarity score.
-  This module simply applies the MIN_SCORE threshold and returns the top-k results,
-  which mirrors the behaviour the cross-encoder provided on cache-misses / fallback.
-
-Public API is preserved so app.py and tests require zero changes.
+Controlled via environment variables:
+  RERANKER_ENABLED=true|false       (default: true)
+  RERANKER_PROVIDER=local|cohere|jina|none (default: local)
+  RERANKER_MODEL_NAME=ms-marco-TinyBERT-L-2-v2
 """
 
+import os
 import structlog
 from typing import List, Dict, Any, Optional
 
 logger = structlog.get_logger("excel_ai.reranker")
 
-# Signals that no local model is loaded (kept for health-check endpoint compatibility).
-RERANKER_ENABLED = False
-DEFAULT_MODEL_NAME = "score-passthrough"
+RERANKER_ENABLED = os.getenv("RERANKER_ENABLED", "true").strip().lower() in ("true", "1", "yes")
+RERANKER_PROVIDER = os.getenv("RERANKER_PROVIDER", "local").strip().lower()
+DEFAULT_MODEL_NAME = os.getenv("RERANKER_MODEL_NAME", "ms-marco-TinyBERT-L-2-v2")
 
 
 class CrossEncoderReranker:
     """
-    Lightweight pass-through reranker.
-
-    Accepts the same interface as the former Cross-Encoder class so that
-    app.py and all existing tests continue to work without modification.
-
-    Re-ranks by the existing retrieval score (cosine similarity from Pinecone
-    or TF-IDF relevance from local RAGEngine), applies MIN_SCORE filtering,
-    and returns the top-k chunks.
-
-    To swap in a real API-based reranker later:
-      1. Add `httpx` calls here to Jina / Cohere rerank endpoint.
-      2. Replace the sort key below with the API-returned scores.
-      3. Flip RERANKER_ENABLED = True in .env.
+    Unified Reranker class maintaining backward compatibility with the existing app.py interface.
     """
 
-    model_name: str = DEFAULT_MODEL_NAME
+    def __init__(self):
+        self.enabled = RERANKER_ENABLED
+        self.provider = RERANKER_PROVIDER
+        self.model_name = DEFAULT_MODEL_NAME
+        self._local_ranker = None
+
+        if self.enabled and self.provider == "local":
+            try:
+                from flashrank import Ranker
+                self._local_ranker = Ranker(model_name=self.model_name, cache_dir=os.path.join(os.path.expanduser("~"), ".cache", "flashrank"))
+                logger.info("FlashRank local CPU reranker loaded successfully", model=self.model_name)
+            except Exception as e:
+                logger.warning("FlashRank initialization notice, will use score-passthrough fallback", error=str(e))
+                self._local_ranker = None
 
     def is_available(self) -> bool:
-        """Returns False — no local model is loaded."""
+        """Returns True if reranking is enabled and provider is operational."""
+        if not self.enabled:
+            return False
+        if self.provider == "local":
+            return self._local_ranker is not None
+        if self.provider in ("cohere", "jina"):
+            return True
         return False
 
     async def rerank(
         self,
         query: str,
         chunks: List[Dict[str, Any]],
-        top_k: int = 4,
+        top_k: int = 6,
         min_score: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Sort chunks by their existing retrieval score, apply MIN_SCORE filter,
-        and return top-k.  O(n log n), no I/O, no RAM overhead.
+        Reranks retrieved candidate chunks using the configured provider.
+        Falls back gracefully to original vector similarity ordering if reranker is unavailable.
         """
         if not chunks:
             return []
 
-        # Sort descending by whatever score key the upstream retriever stored.
+        # Filter initial pool by min_score if provided
+        filtered_chunks = list(chunks)
+        if min_score is not None:
+            filtered_chunks = [
+                c for c in filtered_chunks
+                if float(c.get("score", c.get("relevance_score", 0.0))) >= min_score
+            ]
+        if not filtered_chunks:
+            return []
+
+        if not self.enabled or not query:
+            return self._passthrough_sort(filtered_chunks, top_k)
+
+        # Provider 1: Local FlashRank
+        if self.provider == "local" and self._local_ranker is not None:
+            try:
+                from flashrank import RerankRequest
+                passages = []
+                for idx, c in enumerate(filtered_chunks):
+                    body = c.get("content") or c.get("text") or ""
+                    passages.append({"id": idx, "text": body[:2500]})
+
+                req = RerankRequest(query=query, passages=passages)
+                ranked_items = self._local_ranker.rerank(req)
+
+                reranked_chunks = []
+                for item in ranked_items:
+                    orig_chunk = dict(filtered_chunks[item["id"]])
+                    orig_chunk["rerank_score"] = float(item["score"])
+                    orig_chunk["reranked"] = True
+                    reranked_chunks.append(orig_chunk)
+
+                result = reranked_chunks[:top_k]
+                logger.info(
+                    "Local FlashRank reranker applied",
+                    query_preview=query[:60],
+                    candidates_in=len(filtered_chunks),
+                    chunks_out=len(result),
+                    top_rerank_score=float(result[0].get("rerank_score", 0.0)) if result else 0.0,
+                )
+                return result
+            except Exception as e:
+                logger.warning("FlashRank rerank error, falling back to vector score ordering", error=str(e))
+                return self._passthrough_sort(filtered_chunks, top_k)
+
+        # Provider 2: Cohere Rerank API
+        if self.provider == "cohere":
+            cohere_key = os.getenv("COHERE_API_KEY", "")
+            if cohere_key:
+                try:
+                    import httpx
+                    url = "https://api.cohere.com/v2/rerank"
+                    headers = {
+                        "Authorization": f"Bearer {cohere_key}",
+                        "Content-Type": "application/json"
+                    }
+                    docs = [c.get("content") or c.get("text") or "" for c in filtered_chunks]
+                    payload = {
+                        "model": "rerank-v3.5",
+                        "query": query,
+                        "documents": docs,
+                        "top_n": top_k
+                    }
+                    async with httpx.AsyncClient(timeout=10.0) as client:
+                        resp = await client.post(url, headers=headers, json=payload)
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            reranked_chunks = []
+                            for res in data.get("results", []):
+                                idx = res["index"]
+                                orig_chunk = dict(filtered_chunks[idx])
+                                orig_chunk["rerank_score"] = float(res["relevance_score"])
+                                orig_chunk["reranked"] = True
+                                reranked_chunks.append(orig_chunk)
+                            return reranked_chunks[:top_k]
+                except Exception as cohere_err:
+                    logger.warning("Cohere API rerank warning, falling back to passthrough", error=str(cohere_err))
+
+        # Provider 3: Jina Rerank API
+        if self.provider == "jina":
+            jina_key = os.getenv("JINA_API_KEY", "")
+            if jina_key:
+                try:
+                    import httpx
+                    url = "https://api.jina.ai/v1/rerank"
+                    headers = {
+                        "Authorization": f"Bearer {jina_key}",
+                        "Content-Type": "application/json"
+                    }
+                    docs = [c.get("content") or c.get("text") or "" for c in filtered_chunks]
+                    payload = {
+                        "model": "jina-reranker-v2-base-multilingual",
+                        "query": query,
+                        "documents": docs,
+                        "top_n": top_k
+                    }
+                    async with httpx.AsyncClient(timeout=10.0) as client:
+                        resp = await client.post(url, headers=headers, json=payload)
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            reranked_chunks = []
+                            for res in data.get("results", []):
+                                idx = res["index"]
+                                orig_chunk = dict(filtered_chunks[idx])
+                                orig_chunk["rerank_score"] = float(res["relevance_score"])
+                                orig_chunk["reranked"] = True
+                                reranked_chunks.append(orig_chunk)
+                            return reranked_chunks[:top_k]
+                except Exception as jina_err:
+                    logger.warning("Jina API rerank warning, falling back to passthrough", error=str(jina_err))
+
+        # Default Fallback: Score Passthrough
+        return self._passthrough_sort(filtered_chunks, top_k)
+
+    def _passthrough_sort(self, chunks: List[Dict[str, Any]], top_k: int) -> List[Dict[str, Any]]:
+        """Sorts by upstream dense/TF-IDF score."""
         sorted_chunks = sorted(
             chunks,
             key=lambda c: float(c.get("score", c.get("relevance_score", 0.0))),
             reverse=True,
         )
-
-        # Apply minimum relevance threshold if provided.
-        if min_score is not None:
-            sorted_chunks = [
-                c for c in sorted_chunks
-                if float(c.get("score", c.get("relevance_score", 0.0))) >= min_score
-            ]
-
-        result = sorted_chunks[:top_k]
-
-        logger.info(
-            "Pass-through reranker applied",
-            query_preview=query[:60],
-            candidates_in=len(chunks),
-            chunks_out=len(result),
-            top_score=float(result[0].get("score", 0.0)) if result else 0.0,
-        )
-        return result
+        for c in sorted_chunks:
+            if "rerank_score" not in c:
+                c["rerank_score"] = float(c.get("score", c.get("relevance_score", 0.0)))
+            c["reranked"] = False
+        return sorted_chunks[:top_k]
 
 
-# ---------------------------------------------------------------------------
-# Global singleton — same factory function as before so imports stay identical
-# ---------------------------------------------------------------------------
 _reranker_instance: Optional[CrossEncoderReranker] = None
 
-
 def get_reranker() -> CrossEncoderReranker:
-    """Returns the global singleton CrossEncoderReranker (pass-through) instance."""
+    """Returns the global singleton CrossEncoderReranker instance."""
     global _reranker_instance
     if _reranker_instance is None:
         _reranker_instance = CrossEncoderReranker()
-        logger.info(
-            "Reranker initialised",
-            mode="score-passthrough",
-            note="Local cross-encoder disabled; using cosine-similarity ordering. "
-                 "Swap for Jina/Cohere API when RAM budget allows.",
-        )
     return _reranker_instance

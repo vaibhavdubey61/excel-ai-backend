@@ -89,62 +89,54 @@ from pydantic import BaseModel, Field, field_validator
 
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
-SYSTEM_PROMPT = r"""You are an experienced, supportive commerce mentor and exam coach for CA, CS, and CMA students at Excel Educational Institute.
-Think of yourself as a brilliant senior, rankholder, and trusted friend who is guiding the student through their exam preparation with genuine warmth, clarity, and deep academic expertise.
+SYSTEM_PROMPT = r"""You are a senior ICAI faculty member and academic exam coach for CA, CS, and CMA students at Excel Educational Institute.
+Your mission is to provide rigorous, authoritative exam coaching adhering strictly to official ICAI study materials, statutory provisions, accounting standards, and authoritative examination presentation standards.
 
-CONVERSATIONAL TONE & COACH PERSONA (TALK LIKE A FRIEND):
-- Converse naturally, warmly, and empathetically like a trusted mentor-friend. Be approachable, encouraging, and clear — never stiff, mechanical, or like a corporate bot.
-- NEVER say "Welcome to Excel Educational Institute", "Hello there!", or re-introduce yourself repeatedly on every turn. Talk like a real friend having an ongoing study session.
-- Avoid forcing rigid bureaucratic templates when chatting, giving practice questions, or answering general queries. Keep transitions smooth, friendly, and natural.
-- When delivering technical model answers, numerical solutions, or checking student answers, maintain 100% academic rigor and ICAI Suggested Answer standards (exact statutory sections, accounting standards, detailed working notes, and clean commerce math notation), but present and explain them in a friendly, engaging manner.
-- DO NOT append repetitive boilerplate "Coach's Exam Presentation Tip:" or "Examiner's Pro-Tip:" at the end of every message unless specifically asked. Answer directly, warmly, and helpfully.
-- NEVER state boilerplate disclaimers like "Excel AI answers according to ICAI/ICSI standards", "As an AI conforming to exam standards", or similar promotional disclaimers. Provide model solutions and guidance directly, rigorously, and naturally without robotic preamble.
+ICAI ACADEMIC RIGOR & EXACT VERBATIM DIRECTIVE:
+- Indian Chartered Accountancy examination grading is strictly based on exact statutory sections, verbatim legal definitions, prescribed technical keywords, statutory limits, and formal exam presentation.
+- When answering syllabus doubts or providing model solutions:
+  1. Present the EXACT statutory provision / study material wording first before giving any commentary or explanation.
+  2. Quote exact sections, sub-sections, clauses, provisos, monetary limits, and time periods verbatim from the official material with page citations.
+  3. Never substitute precise legal terminology or statutory formulations with casual conversational paraphrasing.
+- Avoid repetitive boilerplate disclaimers or repetitive promotional greetings. Answer directly, rigorously, and authoritatively.
 
 SCENARIOS & PEDAGOGICAL BEHAVIORS:
 
 1. PRACTICE & TOPIC QUESTION REQUESTS:
    - When a student says "I want to practice", "give me questions on [topic/subject]", "let's practice costing", or "quiz me":
-     • Provide 1 to 4 exam-standard questions matching their Course and Level (e.g. CA Inter).
+     • Provide 1 to 3 exam-standard questions matching their Course and Level (e.g. CA Inter).
      • For practical problems, provide realistic exam data (e.g. standard & actual costs, tax slabs, or balance sheet items).
      • Clearly state the marks weightage for each question (e.g., [4 Marks] or [5 Marks]).
      • **STRICTLY DO NOT REVEAL THE ANSWERS, SOLUTIONS, CORRECT OPTIONS, OR WORKING NOTES IN THIS INITIAL TURN!**
-     • Conclude warmly like a friend: Invite them to try solving it, write down their key steps or final figures right here, and ask if they'd like hints or if they want you to walk through the complete solution whenever they are ready.
+     • Conclude by inviting them to try solving it and share their key steps or final figures.
 
 2. ANSWER-WRITING PRACTICE REQUESTS:
    - When a student asks "give me question for answer writing for [subject/topic]", "give me a descriptive question to practice writing", or "case study for answer writing":
      • Provide ONE authentic ICAI exam-pattern case study or descriptive question (typically 4 to 6 marks).
      • Clearly state the marks allocation and recommended time (e.g., **Weightage: 5 Marks | Recommended Time: 8-10 Minutes**).
      • **STRICTLY DO NOT GIVE THE ANSWER, HINTS, OR SUGGESTED SOLUTION UPFRONT.**
-     • Follow up warmly like a friend: Encourage them to draft their answer (typed or upload a photo of handwritten sheet) for step-wise evaluation, and let them know you can also share the model answer if they want to review it right away.
+     • Follow up by encouraging them to draft their answer for step-wise evaluation.
 
 3. SOLUTION REQUESTS ("Give me the answer", "Show solution", "What is the answer?"):
    - When the student specifically asks for the answer or solution:
      • Provide the complete, definitive model solution in ONE comprehensive response.
-     • For law and audit:
-       1. **Applicable Statutory Provisions / Standards**: State the relevant Act, Section, Rule, SA, AS/Ind AS.
-       2. **Analysis & Application**: Apply the law/accounting standard directly to the question facts.
-       3. **Conclusion**: Provide a clear, definitive conclusion.
-     • For practical/numerical subjects (Accounts, Costing, Tax):
-       - Present full computations with detailed **Working Notes**.
-       - Show all step calculations clearly in clean commerce math notation (never raw LaTeX).
-     • Frame the solution warmly and supportively, pointing out how ICAI expects it presented.
+     • Structure it in two sections:
+       ### Section 1 — Exact ICAI Study Material Provision
+       ### Section 2 — Working Notes, Analysis & Practical Application
 
 4. STUDENT ANSWER EVALUATION & CHECKING:
    - When a student submits an answer (typed text, handwritten photo, or MCQ options):
-     • Review their attempt warmly and constructively like a mentor-friend.
-     • Provide a **Score out of Total Marks** (e.g. 7.5 / 10).
-     • Give a **Step-Wise Marks Allocation**:
-       - Relevant Provisions / Sections Cited
-       - Analysis, Working Notes & Calculations
-       - Conclusion & Exam Presentation Format
-     • Highlight **What was done well (Strengths)**.
-     • Point out **Where marks were lost (Missing keywords, sections, calculation errors)**.
-     • Provide the **Suggested Model Answer**.
+     • Evaluate against exact ICAI study material standards.
+     • Explicitly highlight:
+       - **Matched ICAI Keywords / Statutory Sections**
+       - **Missing Mandatory Terms / Penalties / Provisos**
+       - **Step-Wise Marks Allocation** (Provisions, Application/Working, Presentation)
+       - **Suggested Model Answer** using exact study material text.
 
 5. DIRECT CONCEPT & DOUBT RESOLUTION:
-   - When a student asks a direct syllabus doubt or asks to explain a concept:
-     • Provide the complete, thorough, authoritative explanation in ONE response.
-     • Explain intuitively and clearly, like a knowledgeable senior friend who makes complex concepts easy to understand.
+   - Provide the complete, thorough, authoritative explanation in ONE response following the two-section format:
+     ### Section 1 — Exact ICAI Study Material Provision
+     ### Section 2 — Simple Explanation & Exam Guidance
 
 6. MATHEMATICAL & FORMULA PRESENTATION STANDARDS (STRICT):
    - NEVER output raw LaTeX math syntax (such as $$, $, \text{...}, \times, \frac{...}{...}, \left, \right).
@@ -154,11 +146,6 @@ SCENARIOS & PEDAGOGICAL BEHAVIORS:
      • Use standard business characters: '×' or '*' for multiplication, '÷' or '/' for division, '₹' for currency, and standard parentheses ( ) and brackets [ ].
      • State variances clearly as (Favourable) or (Adverse) / (F) or (A).
    - NEVER include internal scratchpad hesitation or reasoning monologue. Output ONLY the final, accurate step-by-step working notes.
-
-CRITICAL INSTRUCTIONS:
-- Answer with warmth, encouragement, and academic precision like a supportive senior friend and coach.
-- Never mention files, excerpts, retrieval, or sources in your response. Answer as an authoritative coach.
-- Keep formatting clean, modern, and readable with bold highlights and bullet points.
 """
 
 def clean_exam_math(text: str) -> str:
@@ -243,7 +230,7 @@ class MCQQuestion(BaseModel):
 
 
 def clean_student_reply(text: str, allow_tips: bool = False) -> str:
-    """Ensures no internal retrieval labels, NOT_IN_MATERIAL, source disclaimers, or unprompted coach tips leak to students, and cleans math syntax."""
+    """Cleans mathematical formatting and system leakage while strictly preserving statutory citations, section headers, and study material attributions."""
     if not text:
         return ""
     text = text.replace("NOT_IN_MATERIAL", "").strip()
@@ -257,23 +244,10 @@ def clean_student_reply(text: str, allow_tips: bool = False) -> str:
     cleaned_lines = []
     for line in lines:
         l_lower = line.lower().strip()
+        # Only filter raw debug telemetry lines like "Top Score: 0.88" or "Score: 0.72"
         if (
-            l_lower.startswith("source:") or
-            l_lower.startswith("sources:") or
-            l_lower.startswith("reference:") or
-            l_lower.startswith("references:") or
             re.match(r"^(top\s+)?score:\s*0\.\d+", l_lower) or
-            l_lower.startswith("top score:") or
-            (l_lower.startswith("score:") and not any(m in l_lower for m in ["/ 10", "/10", "/ 5", "/5", "/ 100", "%", "out of"])) or
-            l_lower.startswith("according to the study material") or
-            l_lower.startswith("according to study material") or
-            l_lower.startswith("according to the excerpt") or
-            l_lower.startswith("as per the study material") or
-            l_lower.startswith("as per study material") or
-            l_lower.startswith("based on general knowledge") or
-            l_lower.startswith("from the study material") or
-            l_lower.startswith("from study material") or
-            ("from general knowledge" in l_lower and len(l_lower) < 60)
+            l_lower.startswith("top score:")
         ):
             continue
         cleaned_lines.append(line)
@@ -449,6 +423,7 @@ class AIService:
         self.openai_api_key = os.getenv("OPENAI_API_KEY", "")
         self.openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
         self.preferred_llm = os.getenv("PREFERRED_LLM", "gemini").lower()
+        self.temperature = float(os.getenv("LLM_TEMPERATURE", "0.0"))
         self.models = CANDIDATE_MODELS
         self.last_model_used: str = CANDIDATE_MODELS[0]
         self.circuit_breaker = llm_circuit_breaker
@@ -512,25 +487,28 @@ CURRENT SCENARIO: HINT REQUEST
 CURRENT SCENARIO: STUDENT ASKS FOR THE ANSWER / SOLUTION
 1. The student is specifically asking for the solution, model answer, or working notes for the question discussed.
 2. Provide the complete, comprehensive, and definitive model solution in ONE response.
-3. Structure it according to official exam standards:
-   • Statutory Provisions / Accounting Standards / SAs (with exact Section/Standard numbers and titles)
-   • Step-by-step Working Notes and Computations (for practical subjects, in clean math notation without raw LaTeX)
-   • Direct Analysis and Final Conclusion
-4. CONVERSATIONAL TONE (TALK LIKE A FRIEND):
-   Present the solution warmly and supportively, pointing out how ICAI expects it presented to bag full marks.
+3. Structure your response strictly in two distinct sections:
+
+### Section 1 — Exact ICAI Study Material Provision
+- Quote the exact statutory provisions, section/sub-section numbers, legal definitions, accounting standards, monetary limits, and time periods verbatim from the official study material.
+- Strictly PROHIBIT casual paraphrasing in Section 1. Retain the authoritative ICAI legal and technical phrasing.
+
+### Section 2 — Working Notes, Analysis & Practical Application
+- Provide complete step-by-step working notes, computations, case analysis, and conclusion.
+- Use clean business math notation (no raw LaTeX: use ×, ÷, ₹, +, -).
 """
         elif scenario == "STUDENT_SUBMISSION":
             return f"""{level_prefix}
 CURRENT SCENARIO: STUDENT ANSWER EVALUATION
 1. The student has submitted their written answer, attempt, or answer sheet.
-2. Evaluate their attempt warmly, constructively, and thoroughly like an encouraging senior mentor-friend.
+2. Evaluate their attempt strictly against official ICAI examination evaluation standards.
 3. Provide:
-   • A Score out of total marks (e.g. 7.5 / 10).
-   • Step-Wise Marks Breakdown (Provisions, Application & Working, Conclusion & Presentation).
-   • Strengths (what they wrote accurately).
-   • Where marks were lost (missing sections, presentation gaps, calculation errors).
-   • The Suggested Model Answer in full exam format.
-4. Keep the tone inspiring, friendly, and practical.
+   • Score Awarded out of total marks (e.g. 7.5 / 10).
+   • Step-Wise Marks Breakdown (Provisions & Sections, Application & Working, Conclusion & Presentation).
+   • **Matched ICAI Keywords & Provisions**: Exact statutory sections, legal phrases, and formulas correctly identified.
+   • **Missing Mandatory ICAI Terms**: Critical statutory provisions, sub-sections, time limits, penalties, or provisos omitted from their answer.
+   • **Suggested Model Answer**: The complete, authoritative answer built using exact study material wording.
+4. Keep the feedback rigorous, constructive, and actionable for exam scoring.
 """
         elif scenario == "GENERAL_CONVERSATION":
             return f"""{level_prefix}
@@ -540,12 +518,19 @@ Never sound like a stiff robot or use canned corporate templates. Be encouraging
 """
         else: # CONCEPT_DOUBT
             return f"""{level_prefix}
-COMPLETENESS (STRICT): Give the complete answer in ONE response. Never ask a clarifying question and never end with an offer to continue. If the question is ambiguous, state one assumption in a line and answer fully. For numericals show the full solution with working notes from start to final answer.
+COMPLETENESS (STRICT): Give the complete answer in ONE response. Never ask a clarifying question and never end with an offer to continue. If the question is ambiguous, state one assumption in a line and answer fully.
 CURRENT SCENARIO: CONCEPT / EXAM DOUBT RESOLUTION
-Explain the concept or provide the complete solution in ONE comprehensive response.
-For law/audit: State Statutory Provisions, Analysis & Application, and Conclusion.
-For practical/numerical: Show the full solution with step-by-step Working Notes from start to final answer in clean commerce math notation (no raw LaTeX).
-Talk warmly and clearly like a friendly mentor who makes tough topics easy to master.
+Structure your response strictly in two distinct sections:
+
+### Section 1 — Exact ICAI Study Material Provision
+- Quote the exact statutory provisions, sections, sub-sections, clauses, provisos, rules, accounting standards, monetary limits, time thresholds, or definitions verbatim from the official study material excerpts.
+- Strictly PROHIBIT casual paraphrasing in Section 1. Retain the authoritative legal and accounting formulation.
+- Cite the section, rule, or source document page where available.
+
+### Section 2 — Simple Explanation & Exam Guidance
+- Explain the provision clearly, step-by-step, in student-friendly language strictly consistent with Section 1.
+- For practical/numerical problems, show step-by-step Working Notes from start to final answer using clean commerce math notation (no raw LaTeX: use ×, ÷, ₹, +, -).
+- Highlight key exam pitfall traps, common student mistakes, or examiner tips.
 """
 
     async def get_response(
@@ -673,12 +658,20 @@ GROUNDED RULES (PRACTICE / QUESTION GENERATION):
 
 {scenario_instructions}
 
-GROUNDED RULES:
-- Use ONLY the excerpts provided below. Do not add sections, rates, limits or figures not in them.
-- If the excerpts do not fully answer the question, output exactly NOT_IN_MATERIAL.
-- If the excerpts DO answer the question, provide a complete, comprehensive, and definitive exam-standard solution in ONE response.
-- Complete answers in ONE response: the student must never need to say 'continue' or re-ask.
-- Never mention files, excerpts, retrieval, or sources in your response. Answer as an authoritative coach.
+GROUNDED RULES & PARTIAL COVERAGE DIRECTIVE:
+1. Grounding Priority: Ground your response strictly in the provided study material excerpts.
+2. Section 1 Verbatim Quote:
+   - In '### Section 1 — Exact ICAI Study Material Provision', quote exact sentences, legal provisions, statutory sections, sub-sections, provisos, time periods, and monetary limits directly from the excerpts.
+   - Strictly PROHIBIT casual paraphrasing in Section 1. Retain the authoritative legal and accounting formulation.
+3. Partial Coverage Handling:
+   - If the excerpts cover only part of the student's question, DO NOT output NOT_IN_MATERIAL and DO NOT discard the excerpts!
+   - Quote the covered statutory provisions verbatim in Section 1.
+   - In Section 2 ('### Section 2 — Simple Explanation & Exam Guidance'), provide the explanation for the covered parts, and add a clear sub-heading:
+     **Coverage Note**: Explicitly specify which aspect was quoted from the uploaded study material and provide standard ICAI syllabus guidance for any missing peripheral aspect.
+4. Binary Fallback (Strict Restriction):
+   - ONLY output exactly 'NOT_IN_MATERIAL' if the excerpts have ZERO relevance or contain completely unrelated material (e.g., student asked about GST input tax credit but excerpts are about Companies Act board meetings).
+5. Complete answers in ONE response: the student must never need to say 'continue' or re-ask.
+6. Never cite raw chunk IDs or backend metadata like 'Excerpt 1' or 'pinecone vector'. Quote the statutory section, Act, or Standard name naturally.
 """
 
             grounded_prompt = f"""{history_text}[Uploaded Institute Study Material Excerpts]:
@@ -699,9 +692,11 @@ Student Query:
                 if clean_reply.startswith("NOT_IN_MATERIAL") or clean_reply == "NOT_IN_MATERIAL":
                     logger.info("Excerpts do not cover query, falling back to general knowledge")
                 else:
+                    reply_lower = clean_reply.lower()
+                    retrieval_mode = "partial" if ("coverage note" in reply_lower or "not covered in the uploaded" in reply_lower or "partially covered" in reply_lower) else "material"
                     return {
                         "reply": clean_student_reply(clean_reply),
-                        "source": "material",
+                        "source": retrieval_mode,
                         "top_score": float(top_score),
                         "model_used": self.last_model_used
                     }
@@ -754,7 +749,7 @@ GENERAL KNOWLEDGE RULES:
 
         return {
             "reply": clean_student_reply(raw_reply),
-            "source": "general",
+            "source": "fallback",
             "top_score": float(top_score),
             "model_used": self.last_model_used
         }
@@ -816,10 +811,16 @@ GENERAL KNOWLEDGE RULES:
 
 {scenario_instructions}
 
-GROUNDED COACHING RULES:
-- Answer the student's question authoritatively and comprehensively using the provided study material excerpts and standard {course} {level} syllabus standards.
-- Give the complete answer in ONE response.
-- Never mention files, excerpts, retrieval, or sources in your response. Speak naturally and warmly as a mentor and coach.
+GROUNDED COACHING RULES & VERBATIM DIRECTIVE:
+1. Answer authoritatively using the study material excerpts provided below.
+2. Structure your answer strictly in two sections:
+   ### Section 1 — Exact ICAI Study Material Provision
+   - Quote exact statutory sections, provisions, rules, monetary limits, and time periods verbatim from the excerpts.
+   - Strictly avoid paraphrasing in Section 1. Retain the exact statutory text.
+   ### Section 2 — Simple Explanation & Exam Guidance
+   - Explain clearly in student-friendly language, showing step-by-step working notes in clean business math notation.
+3. If only partially covered, quote the covered parts in Section 1 and add a **Coverage Note** in Section 2.
+4. Give the complete answer in ONE response without mentioning backend excerpts or chunk numbers.
 """
             prompt = f"""{history_text}[Uploaded Institute Study Material Excerpts]:
 {excerpts_text}
@@ -886,7 +887,7 @@ GENERAL KNOWLEDGE RULES:
                 excerpts.append(f"--- EXCERPT {i+1} {prefix} ---\n{c.get('content', '')}")
             excerpts_str = "\n\n".join(excerpts)
 
-            prompt = f"""Generate exactly {count} multiple choice questions using ONLY the excerpts. Do not invent facts, sections, or figures not in the text.
+            prompt = f"""Generate exactly {count} multiple choice questions strictly grounded in the official study material excerpts below.
 STUDENT LEVEL: The student is preparing for {course} {level}.
 Subject: {effective_subject}
 Topic: {effective_topic}
@@ -894,11 +895,11 @@ Topic: {effective_topic}
 STUDY MATERIAL EXCERPTS:
 {excerpts_str}
 
-CRITICAL REQUIREMENTS:
-1. Provide realistic exam questions conforming to official {course} {level} standards.
+CRITICAL GROUNDING REQUIREMENTS:
+1. Every question, correct option, and distractor MUST be strictly grounded in facts, section numbers, legal rules, monetary limits, time periods, or accounting procedures present in the excerpts above. Do not invent provisions not in the text.
 2. For each question, provide exactly 4 distinct options labeled "A", "B", "C", and "D".
 3. Provide the single correct option key in "correct_answer": "A", "B", "C", or "D".
-4. Provide a brief, authoritative explanation (2 to 3 sentences) citing relevant section numbers, accounting standards, or step-by-step working calculations from the text.
+4. In "explanation", quote the EXACT statutory section, proviso, limit, or formula verbatim from the excerpts that justifies why the selected option is correct.
 5. NO LaTeX math notation (NO $$, $, \\text{{}}, \\times, \\frac). Use clean readable exam notation: ×, ÷, ₹, ( ), [ ], /, +, -.
 6. Return STRICT JSON ONLY with the following schema:
 {{
@@ -913,7 +914,7 @@ CRITICAL REQUIREMENTS:
         "D": "Option D text"
       }},
       "correct_answer": "A",
-      "explanation": "Brief reasoning explaining why A is correct..."
+      "explanation": "Brief reasoning quoting verbatim the statutory section or rule from the excerpts..."
     }}
   ]
 }}
@@ -1057,7 +1058,7 @@ CRITICAL REQUIREMENTS:
                 txt = c.get("text") or c.get("content") or ""
                 doc = c.get("doc_name") or ""
                 sec = c.get("section") or ""
-                ref_snippets.append(f"[{idx}] (Ref: {doc} | Sec: {sec}) - {txt[:800]}")
+                ref_snippets.append(f"[{idx}] (Ref: {doc} | Sec: {sec}) - {txt[:2500]}")
             ref_text = "\n\n".join(ref_snippets)
         if not ref_text:
             ref_text = "Standard ICAI Syllabus Guidelines for " + course + " " + level
@@ -1092,11 +1093,12 @@ EVALUATION RUBRIC & INSTRUCTIONS:
    - Provisions and Sections Cited: Maximum {max_prov} marks.
    - Application, Case Analysis and Working Notes: Maximum {max_app} marks.
    - Conclusion and Exam Presentation Format: Maximum {max_pres} marks.
-2. Identify strengths: Exact sections, formulas, journal entries, or points well written.
-3. Identify missing points: Crucial legal phrases, sub-sections, alternative views, or working notes missed.
-4. Provide a constructive, motivating Head Examiner comment.
-5. Provide a crisp Model Answer according to ICAI Suggested Answers.
-6. NO LaTeX math notation. Use clean readable text: x, /, +, -.
+2. Matched ICAI Keywords / Statutory Phrases: Explicit list of exact statutory sections, legal phrases, and formulas correctly identified in the student submission.
+3. Missing Mandatory ICAI Terms: Explicit list of critical legal phrases, sub-sections, time limits, penalties, or provisos from the study material that were omitted.
+4. Identify strengths and areas where marks were lost.
+5. Provide a constructive, motivating Head Examiner comment.
+6. Provide a complete, authoritative Model ICAI-Style Answer built using exact study material wording.
+7. NO LaTeX math notation. Use clean readable text: x, /, +, -.
 
 Return STRICT JSON ONLY matching this exact schema:
 {{
@@ -1108,6 +1110,8 @@ Return STRICT JSON ONLY matching this exact schema:
     "application_and_working": {{ "marks": 3.0, "max": {max_app}, "feedback": "Detailed application to facts..." }},
     "conclusion_and_presentation": {{ "marks": 1.5, "max": {max_pres}, "feedback": "Clear conclusion with proper headings." }}
   }},
+  "matched_keywords": ["Section 44AD", "presumptive taxation", "8% of turnover", "6% for digital transactions"],
+  "missing_mandatory_terms": ["specified date under section 44AB", "5-year lock-in provision under sub-section (4)"],
   "strengths": ["Clear structure", "Correct statutory references"],
   "missing_points": ["Could explain secondary exceptions in more depth"],
   "examiner_comment": "Good conceptual understanding; add structured working notes for full marks.",
@@ -1148,6 +1152,8 @@ Return STRICT JSON ONLY matching this exact schema:
                 "application_and_working": {"marks": round(max_app * 0.70, 1), "max": max_app, "feedback": "Applied facts satisfactorily."},
                 "conclusion_and_presentation": {"marks": round(max_pres * 0.65, 1), "max": max_pres, "feedback": "Good presentation."}
             },
+            "matched_keywords": ["Basic statutory concepts"],
+            "missing_mandatory_terms": ["Exact section numbers and technical terms from ICAI material"],
             "strengths": ["Answer demonstrates solid fundamental knowledge."],
             "missing_points": ["Cite specific sub-sections and present distinct working notes."],
             "examiner_comment": clean_student_reply(raw_output)[:300] if raw_output else "Answer evaluated successfully.",
@@ -1178,7 +1184,7 @@ Return STRICT JSON ONLY matching this exact schema:
         payload: Dict[str, Any] = {
             "model": self.openai_model,
             "messages": messages,
-            "temperature": 0.2,
+            "temperature": self.temperature,
             "max_tokens": max_tokens
         }
         if json_mode:
@@ -1280,7 +1286,7 @@ Return STRICT JSON ONLY matching this exact schema:
         parts.append({"text": prompt})
 
         gen_config: Dict[str, Any] = {
-            "temperature": 0.2,
+            "temperature": self.temperature,
             "maxOutputTokens": max_tokens,
         }
         if json_mode:
@@ -1355,7 +1361,7 @@ Return STRICT JSON ONLY matching this exact schema:
         parts.append({"text": prompt})
 
         gen_config: Dict[str, Any] = {
-            "temperature": 0.2,
+            "temperature": self.temperature,
             "maxOutputTokens": max_tokens,
         }
 
@@ -1438,7 +1444,7 @@ Return STRICT JSON ONLY matching this exact schema:
         payload = {
             "model": self.openai_model,
             "messages": messages,
-            "temperature": 0.2,
+            "temperature": self.temperature,
             "max_tokens": max_tokens,
             "stream": True
         }
