@@ -37,15 +37,31 @@
 
 ## 3. Side-by-Side Benchmark Performance
 
-| Metric | Baseline (Pre-Upgrade) | Phase 1 (Prompts + Rerank) | Phase 2 (Hybrid + Unified Parser) | Net Improvement |
+### A. Comprehensive Multi-Question Evaluation Benchmark (`eval_verbatim.py` across 12 Exam Questions)
+Like-for-like averages across 12 representative exam questions spanning CA Foundation, Intermediate, and Final:
+
+| Metric | Baseline (Pre-Upgrade) | Phase 1 (Prompt + FlashRank) | Phase 2 (Hybrid RRF + PyMuPDF) | Net Improvement |
 | :--- | :--- | :--- | :--- | :--- |
-| **Two-Section Format Compliance** | **0.0%** (Casual conversational tone) | **100.0%** (Strict statutory quotes) | **100.0%** (Strict statutory quotes) | **+100.0%** |
-| **Verbatim Section 1 Phrase Overlap** | **0.0%** | **18.58%** | **70.59%** (Section 68 Corporate Law) | **+70.59%** |
-| **Multi-Column Tables Preserved** | **0 / 4 (0%)** (Split across linebreaks) | **0 / 4 (0%)** (Old vectors) | **4 / 4 (100.0%)** (Intact Markdown tables) | **+100.0%** |
-| **Cross-Page Provision Continuity** | ❌ Cut at page boundary | ❌ Cut at page boundary | ✅ Continuous cross-page assembly | **Fixed** |
-| **Superscript Footnote Fusion** | ❌ Fused (e.g. `Section 21`) | ❌ Fused in raw text | ✅ Detached (e.g. `Section 2 [^1]`) | **Fixed** |
-| **Reranker Candidate Top-K** | None (5 unranked vectors) | 18 candidates -> Top 6 | 18 dense + 18 FTS (RRF) -> Top 6 | **High Precision** |
-| **Regression Test Suite (`eval_questions.py`)** | N/A | **10/10 Passed (100%)** | **10/10 Passed (100%)** | **Zero Regressions** |
+| **Two-Section Format Compliance** | **0.0%** (Casual conversational tone) | **100.0%** (12/12 compliant) | **100.0%** (12/12 compliant) | **+100.0%** |
+| **Average Section 1 Verbatim Overlap %** | **0.0%** (No Section 1) | **18.58%** | **21.95%** (12-question suite avg) | **+21.95%** |
+| **Average Top Chunk Score** | **~0.45** (Unranked 5 vectors) | **0.5354** | **0.6499** | **+0.20** |
+| **General Fallback Rate** | **100.0%** (Grounded quotes discarded) | **25.0%** (3/12 fallback) | **8.3%** (1/12 fallback) | **-91.7%** |
+| **Partial Grounding Active Rate** | **0.0%** (Binary fallback) | **58.3%** (7/12 partial) | **75.0%** (9/12 partial) | **+75.0%** |
+| **Regression Test Suite (`eval_questions.py`)** | N/A | **10/10 Passed (100.0%)** | **10/10 Passed (100.0%)** | **Zero Regressions** |
+
+---
+
+### B. Namespace Retrieval & Structural Comparison (`compare_namespaces.py` across 4 Identical Queries)
+Side-by-side comparison between Legacy Production (`ca-inter`) and Staging Verbatim (`v2_verbatim`):
+
+| Metric | Legacy `ca-inter` (Production) | Staging `v2_verbatim` (Staging) | Structural Diagnosis |
+| :--- | :--- | :--- | :--- |
+| **Multi-Column Markdown Tables Preserved** | **0 / 4 (0.0%)** | **4 / 4 (100.0%)** | Intact Markdown tables extracted by `pdfplumber` |
+| **Cross-Page Continuity** | ❌ Cut at physical page breaks | ✅ Continuous cross-page assembly | Provisos & lists preserved across page boundaries |
+| **Superscript Footnote Detachment** | ❌ Fused (e.g., `Section 21`) | ✅ Detached (e.g., `Section 2 [^1]`) | PyMuPDF font-size & baseline flag detection |
+| **Avg Top Chunk Score (4 queries)** | **0.7605** | **0.7144** | Fused RRF candidates reranked via FlashRank |
+| **Ingested Topic Overlap % (Q1 & Q2 Corporate Law)** | **79.15%** (avg of 90.6% & 67.7%) | **69.95%** (avg of 72.6% & 67.3%) | High-fidelity verbatim grounding with tables |
+| **Overall 4-Query Overlap %** | **70.84%** (Full subject indexed) | **34.98%** (Only 2 chapters in staging) | Staging clean partial grounding on uningested chaps |
 
 ---
 
