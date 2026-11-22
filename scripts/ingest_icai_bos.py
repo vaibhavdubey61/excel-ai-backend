@@ -23,6 +23,21 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
+# Force staging database for isolation
+STAGING_DB = os.path.join(ROOT_DIR, "data", "app_staging.db")
+if not os.environ.get("DB_PATH"):
+    os.environ["DB_PATH"] = STAGING_DB
+
+# Abort safety guard: never run against production data/app.db unless ALLOW_PROD_DB=1
+resolved_db = os.path.abspath(os.environ.get("DB_PATH", STAGING_DB))
+prod_db = os.path.abspath(os.path.join(ROOT_DIR, "data", "app.db"))
+if resolved_db == prod_db and os.environ.get("ALLOW_PROD_DB") != "1":
+    sys.exit(f"CRITICAL SAFETY ABORT: Script attempted to run against production database ({resolved_db}). Set ALLOW_PROD_DB=1 to override.")
+
+import logging
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 from cloud_vector_store import CloudVectorStore, PINECONE_INDEX_HOST, QuotaExhaustedError
 from ingest_materials import detect_subject, extract_chunks_from_pdf_stream
 import db
@@ -285,6 +300,22 @@ async def ingest_chapter(chapter_info: Dict[str, str], course: str, level: str, 
                     f.write(resp.content)
             else:
                 raise Exception(f"HTTP {resp.status_code} downloading {pdf_url}")
+
+    # Skip TOC, Index, and Initial Pages files to preserve namespace quality
+    if doc_name.lower().endswith("-ip.pdf") or "-ip." in doc_name.lower() or "initial pages" in chapter_title.lower() or "preface" in chapter_title.lower() or "index" in chapter_title.lower():
+        print(f"  [Skip TOC/IP]: Skipping '{doc_name}' ({chapter_title})")
+        return {
+            "doc_name": doc_name,
+            "chapter": chapter_title,
+            "subject": subject,
+            "course": course,
+            "level": level,
+            "language": language,
+            "pages": 0,
+            "chunks": 0,
+            "status": "skipped (TOC/Initial Pages)",
+            "local_path": local_pdf_path
+        }
 
     with open(local_pdf_path, "rb") as f:
         pdf_bytes = f.read()

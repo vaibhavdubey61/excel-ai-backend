@@ -14,11 +14,59 @@ Solves the exact statutory terminology challenge:
 import os
 import re
 import sqlite3
+import traceback
+import asyncio
 import structlog
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 import db
 
 logger = structlog.get_logger("excel_ai.hybrid_search")
+
+_fts_initialized = False
+
+def is_toc_or_junk_chunk(doc_name: str, content: str) -> Tuple[bool, str]:
+    """
+    Excludes files ending '-ip.pdf', 'test.pdf', and chunks matching TOC heuristics:
+    - Files ending with -ip.pdf (initial pages/prefaces)
+    - File named test.pdf (temporary unit tests)
+    - Dotted leaders (e.g. 'Chapter 1 ............ 1.1' or multiple lines with '.... <number>')
+    - Repeated index lines ('Unit - X', 'Chapter - X', 'Part - X' or lines ending with page numbers)
+    - High index line density (>45% short lines ending with page numbers)
+    - Very low prose sentence density (many short lines, no standard sentences, with contents/index keywords)
+    """
+    d_lower = (doc_name or "").lower().strip()
+    if re.search(r'[-_]ip([-_].*)?\.pdf$', d_lower) or "-ip.pdf" in d_lower or "initial_pages" in d_lower or "index" in d_lower:
+        return True, "initial_pages_file"
+    if "test.pdf" in d_lower:
+        return True, "test_pdf_file"
+
+    text = (content or "").strip()
+    if not text or len(text) < 30:
+        return True, "too_short"
+
+    # Dotted leaders (e.g., 'Chapter 1 ........... 1.1' or '......... 45')
+    if len(re.findall(r'\.{3,}\s*\d+', text)) >= 2:
+        return True, "dotted_leaders"
+
+    lines = [line.strip() for line in text.split("\n") if line.strip()]
+    if len(lines) >= 3:
+        index_line_count = 0
+        for line in lines:
+            if re.search(r'^(unit|chapter|part|module|paper|section|annexure)\s*[-:]?\s*\d+', line, re.I):
+                index_line_count += 1
+            elif re.search(r'\b(page|pg\.?)\s*\d+$', line, re.I) or re.search(r'\s+\d{1,4}\s*$', line):
+                if len(line.split()) <= 10:
+                    index_line_count += 1
+        if (index_line_count / len(lines)) >= 0.45 and len(lines) >= 4:
+            return True, f"index_line_density_{index_line_count}/{len(lines)}"
+
+    words = text.split()
+    if len(words) >= 35:
+        sentences = [s for s in re.split(r'[.!?]\s+', text) if len(s.split()) >= 6]
+        if len(sentences) <= 1 and re.search(r'\b(contents|index|table of contents|syllabus mapping)\b', text, re.I):
+            return True, "contents_low_sentence_density"
+
+    return False, ""
 
 def get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
     target_path = db_path or db.get_db_path()
@@ -27,8 +75,12 @@ def get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     return conn
 
-def init_fts_index(db_path: Optional[str] = None):
+def init_fts_index(db_path: Optional[str] = None, force: bool = False):
     """Initializes the FTS5 full-text search table if not already created."""
+    global _fts_initialized
+    if _fts_initialized and not force:
+        return
+
     conn = get_connection(db_path)
     try:
         with conn:
@@ -36,6 +88,8 @@ def init_fts_index(db_path: Optional[str] = None):
                 CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
                     chunk_id UNINDEXED,
                     namespace,
+                    course,
+                    level,
                     subject,
                     section_or_standard,
                     doc_name,
@@ -45,6 +99,7 @@ def init_fts_index(db_path: Optional[str] = None):
                     tokenize = 'porter unicode61'
                 );
             """)
+        _fts_initialized = True
         logger.info("Initialized SQLite FTS5 table 'chunk_fts'", db_path=db_path or db.get_db_path())
     except Exception as e:
         logger.error("Error initializing FTS5 table", error=str(e))
@@ -61,6 +116,8 @@ def index_chunks(chunks: List[Dict[str, Any]], namespace: str = "", db_path: Opt
         with conn:
             for c in chunks:
                 chunk_id = c.get("id") or ""
+                course = c.get("course") or ""
+                level = c.get("level") or ""
                 subject = c.get("subject") or "General"
                 sec_std = c.get("section_or_standard") or c.get("section") or ""
                 doc_name = c.get("doc_name") or ""
@@ -72,10 +129,10 @@ def index_chunks(chunks: List[Dict[str, Any]], namespace: str = "", db_path: Opt
                 conn.execute("DELETE FROM chunk_fts WHERE chunk_id = ?", (chunk_id,))
                 conn.execute(
                     """
-                    INSERT INTO chunk_fts(chunk_id, namespace, subject, section_or_standard, doc_name, page_start, page_end, content)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO chunk_fts(chunk_id, namespace, course, level, subject, section_or_standard, doc_name, page_start, page_end, content)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (chunk_id, namespace, subject, sec_std, doc_name, page_start, page_end, content)
+                    (chunk_id, namespace, course, level, subject, sec_std, doc_name, page_start, page_end, content)
                 )
         logger.info("Indexed chunks into FTS5", count=len(chunks), namespace=namespace)
     except Exception as e:
@@ -94,21 +151,30 @@ def clean_fts_query(query: str) -> str:
 
     # Add other alphanumeric tokens (length >= 3)
     words = re.findall(r'[a-zA-Z0-9]{3,}', query)
-    stop_words = {"what", "are", "the", "and", "for", "under", "with", "from", "explain", "describe", "give", "how", "can"}
+    stop_words = {
+        "what", "are", "the", "and", "for", "under", "with", "from", "explain",
+        "describe", "give", "how", "can", "analyse", "analyze", "discuss", "evaluate",
+        "state", "mention", "marks", "per", "their", "this", "that", "there", "some",
+        "into", "been", "have", "more", "also", "about", "which", "over"
+    }
     for w in words:
         w_lower = w.lower()
         if w_lower not in stop_words and not any(w_lower in sp.lower() for sp in sec_patterns):
-            cleaned_terms.append(f"{w}*")
+            safe_w = re.sub(r'[^a-zA-Z0-9]', '', w)
+            if len(safe_w) >= 3:
+                cleaned_terms.append(f"{safe_w}*")
 
     if not cleaned_terms:
-        return query.strip().replace('"', '')
+        fallback_words = [re.sub(r'[^a-zA-Z0-9]', '', w) for w in words if len(w) >= 3]
+        return " OR ".join([f"{w}*" for w in fallback_words[:10]])
 
-    # Combine with OR or AND
-    return " OR ".join(cleaned_terms[:8])
+    # Combine with OR, supporting up to 20 high-signal keyword terms
+    return " OR ".join(cleaned_terms[:20])
 
 def fts_search(
     query: str,
     namespace: str = "",
+    level: Optional[str] = None,
     top_k: int = 18,
     db_path: Optional[str] = None
 ) -> List[Dict[str, Any]]:
@@ -122,7 +188,7 @@ def fts_search(
     results = []
     try:
         sql = """
-            SELECT chunk_id, namespace, subject, section_or_standard, doc_name, page_start, page_end, content,
+            SELECT chunk_id, namespace, course, level, subject, section_or_standard, doc_name, page_start, page_end, content,
                    bm25(chunk_fts) as rank_score
             FROM chunk_fts
             WHERE chunk_fts MATCH ?
@@ -131,6 +197,9 @@ def fts_search(
         if namespace:
             sql += " AND (namespace = ? OR namespace = '')"
             params.append(namespace)
+        if level:
+            sql += " AND (LOWER(level) = LOWER(?) OR level = '')"
+            params.append(level)
 
         sql += " ORDER BY rank_score ASC LIMIT ?"
         params.append(top_k)
@@ -139,26 +208,43 @@ def fts_search(
         rows = cursor.fetchall()
 
         for idx, row in enumerate(rows):
+            doc_name = row["doc_name"] or ""
+            content = row["content"] or ""
+            is_junk, reason = is_toc_or_junk_chunk(doc_name, content)
+            if is_junk:
+                logger.debug("Excluded junk/TOC chunk from FTS", doc_name=doc_name, reason=reason)
+                continue
+
             # bm25 rank_score in SQLite is negative where lower (more negative) is better
             raw_bm25 = float(row["rank_score"])
-            norm_score = round(1.0 / (1.0 + max(0.0, -raw_bm25)), 4)
+            norm_score = round(1.0 - (1.0 / (1.0 + max(0.0, -raw_bm25))), 4)
             page_start = row["page_start"] or ""
             page_end = row["page_end"] or ""
             page_str = f"Page {page_start}" if page_start == page_end else f"Pages {page_start}-{page_end}"
 
             results.append({
                 "id": row["chunk_id"],
-                "doc_name": row["doc_name"],
+                "doc_name": doc_name,
                 "section": f"{row['section_or_standard']} ({page_str})" if row["section_or_standard"] else page_str,
                 "section_or_standard": row["section_or_standard"],
                 "subject": row["subject"],
-                "content": row["content"],
+                "course": row["course"] if "course" in row.keys() else "",
+                "level": row["level"] if "level" in row.keys() else "",
+                "page_start": row["page_start"],
+                "page_end": row["page_end"],
+                "content": content,
                 "score": norm_score,
                 "fts_score": raw_bm25,
                 "fts_rank": idx + 1
             })
     except Exception as e:
-        logger.warning("FTS search notice", query=fts_q, error=str(e))
+        logger.warning(
+            "FTS search error",
+            query=fts_q,
+            error_type=type(e).__name__,
+            error=repr(e),
+            traceback=traceback.format_exc()
+        )
     finally:
         conn.close()
 
@@ -188,8 +274,11 @@ def reciprocal_rank_fusion(
     for rank, chunk in enumerate(fts_chunks, start=1):
         cid = chunk.get("id") or chunk.get("doc_name", "") + "_fts_" + str(rank)
         if cid in doc_map:
-            # Preserve existing dense score
+            # Preserve existing dense score and backfill missing metadata
             doc_map[cid]["fts_score"] = chunk.get("fts_score")
+            for meta_key in ("page_start", "page_end", "doc_name", "subject", "section", "section_or_standard"):
+                if not doc_map[cid].get(meta_key) and chunk.get(meta_key):
+                    doc_map[cid][meta_key] = chunk.get(meta_key)
         else:
             doc_map[cid] = chunk
         scores[cid] = scores.get(cid, 0.0) + weight_fts * (1.0 / (k + rank))
@@ -211,32 +300,73 @@ async def hybrid_retrieve(
     query: str,
     cloud_store,
     namespace: str = "",
+    level: Optional[str] = None,
     top_k: int = 18,
     db_path: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """
-    Orchestrates dense Pinecone retrieval + local BM25 FTS retrieval,
+    Orchestrates dense Pinecone retrieval + local BM25 FTS retrieval concurrently,
     fusing them via Reciprocal Rank Fusion (RRF).
+    Guarantees that FTS candidates are preserved even if dense vector retrieval times out or hits 429.
     """
     dense_results: List[Dict[str, Any]] = []
-    if cloud_store and cloud_store.is_ready():
-        try:
-            raw_dense = await cloud_store.query(
-                query_text=query,
-                namespace=namespace,
-                top_k=top_k
-            )
-            dense_results = list(raw_dense)
-        except Exception as e:
-            logger.warning("Dense vector retrieval notice", namespace=namespace, error=str(e))
 
-    # Run local SQLite BM25 FTS query
-    fts_results = fts_search(
-        query=query,
-        namespace=namespace,
-        top_k=top_k,
-        db_path=db_path
-    )
+    async def _fetch_dense() -> List[Dict[str, Any]]:
+        if not cloud_store or not cloud_store.is_ready():
+            return []
+        try:
+            # 8.0s timeout for remote embedding + Pinecone query
+            raw_dense = await asyncio.wait_for(
+                cloud_store.query(
+                    query_text=query,
+                    namespace=namespace,
+                    top_k=top_k
+                ),
+                timeout=8.0
+            )
+            filtered = []
+            for c in raw_dense:
+                doc_name = c.get("doc_name") or c.get("source_file") or ""
+                content = c.get("content") or c.get("text") or ""
+                is_junk, reason = is_toc_or_junk_chunk(doc_name, content)
+                if not is_junk:
+                    filtered.append(c)
+                else:
+                    logger.debug("Excluded junk/TOC chunk from Dense", doc_name=doc_name, reason=reason)
+            return filtered
+        except Exception as e:
+            logger.warning(
+                "Dense vector retrieval notice",
+                namespace=namespace,
+                error_type=type(e).__name__,
+                error=repr(e)
+            )
+            return []
+
+    def _fetch_fts() -> List[Dict[str, Any]]:
+        try:
+            return fts_search(
+                query=query,
+                namespace=namespace,
+                level=level,
+                top_k=top_k,
+                db_path=db_path
+            )
+        except Exception as e:
+            logger.warning(
+                "FTS retrieval error",
+                error_type=type(e).__name__,
+                error=repr(e),
+                traceback=traceback.format_exc()
+            )
+            return []
+
+    # Run dense retrieval and fast local SQLite FTS retrieval in parallel
+    loop = asyncio.get_running_loop()
+    dense_task = asyncio.create_task(_fetch_dense())
+    fts_task = loop.run_in_executor(None, _fetch_fts)
+
+    dense_results, fts_results = await asyncio.gather(dense_task, fts_task)
 
     if not dense_results and not fts_results:
         return []

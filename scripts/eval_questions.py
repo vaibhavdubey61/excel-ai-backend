@@ -2,19 +2,17 @@
 """
 scripts/eval_questions.py
 
-Runs 10 standard CA examination questions across levels (Foundation, Inter, Final)
-through the /api/chat endpoint (mocked or live if keys present) and rigorously verifies:
-1. Non-empty complete answer
-2. Zero source/citation/telemetry leaks (no banned phrases)
-3. Zero LaTeX syntax glitches ($$, \\text, etc.)
-4. Single-turn completeness (no prompts to 'continue')
-
-Usage:
-    python scripts/eval_questions.py
+Mock Format Smoke-Check:
+Validates /api/chat response formatting, JSON structure, and telemetry leakage filters
+across 10 standard CA exam questions using pre-canned mock responses (or live LLM if keys configured).
+NOTE: In mock mode, this replaces BOTH LLM generation (AIService.get_response) and
+cloud retrieval (CloudVectorStore.query). It is a format smoke-check, not an evaluation
+of real Pinecone retrieval or LLM accuracy.
 """
 import os
 import sys
 import re
+import logging
 from typing import List, Dict, Any
 from unittest.mock import patch, AsyncMock
 
@@ -22,6 +20,20 @@ from unittest.mock import patch, AsyncMock
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
+
+# Force staging database for isolation
+STAGING_DB = os.path.join(ROOT_DIR, "data", "app_staging.db")
+if not os.environ.get("DB_PATH"):
+    os.environ["DB_PATH"] = STAGING_DB
+
+# Abort safety guard: never run against production data/app.db unless ALLOW_PROD_DB=1
+resolved_db = os.path.abspath(os.environ.get("DB_PATH", STAGING_DB))
+prod_db = os.path.abspath(os.path.join(ROOT_DIR, "data", "app.db"))
+if resolved_db == prod_db and os.environ.get("ALLOW_PROD_DB") != "1":
+    sys.exit(f"CRITICAL SAFETY ABORT: Script attempted to run against production database ({resolved_db}). Set ALLOW_PROD_DB=1 to override.")
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 from fastapi.testclient import TestClient
 import app
@@ -334,11 +346,11 @@ def run_evaluation() -> bool:
     use_mock = not gemini_key
 
     print("=" * 86, flush=True)
-    print("         EXCEL AI COACH - COMPREHENSIVE EXAM EVALUATION SUITE", flush=True)
+    print("         EXCEL AI COACH - MOCK FORMAT SMOKE-CHECK", flush=True)
     print("=" * 86, flush=True)
     print(f"Total Exam Questions: {len(BENCHMARK_QUESTIONS)}", flush=True)
     print(f"Target Tracks:        CA Foundation, CA Inter, CA Final", flush=True)
-    print(f"Execution Mode:       {'Live Google Gemini API' if not use_mock else 'Calibrated Benchmarks (Mock)'}", flush=True)
+    print(f"Execution Mode:       {'Live Google Gemini API' if not use_mock else 'Calibrated Benchmarks (Mock Mode: replaces LLM + Retrieval)'}", flush=True)
     print(f"Validation Checks:     Non-Empty, Zero Leaks, No LaTeX Glitches, Single-Turn Complete\n", flush=True)
 
     results = []
@@ -443,10 +455,10 @@ def run_evaluation() -> bool:
     print("=" * 86, flush=True)
 
     if total_passed == len(results):
-        print("ALL QUALITY CHECKS PASSED: Ready for student deployment and presentation showcase.", flush=True)
+        print("MOCK FORMAT SMOKE-CHECK COMPLETE: All 10 questions passed format, LaTeX, and telemetry-leak checks.", flush=True)
         return True
     else:
-        print("QUALITY VIOLATIONS DETECTED: Please review the failed items above.", flush=True)
+        print("MOCK FORMAT SMOKE-CHECK VIOLATIONS: Please review the failed items above.", flush=True)
         return False
 
 

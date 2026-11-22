@@ -18,3 +18,5 @@ eval_*.json
 *.zip
 *.tgz
 mobile_app/
+diff_vs_main.patch
+*.patch

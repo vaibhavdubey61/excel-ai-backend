@@ -22,7 +22,19 @@ if ROOT_DIR not in sys.path:
 
 # Force isolated staging DB and staging namespace
 STAGING_DB = os.path.join(ROOT_DIR, "data", "app_staging.db")
-os.environ["DB_PATH"] = STAGING_DB
+if not os.environ.get("DB_PATH"):
+    os.environ["DB_PATH"] = STAGING_DB
+
+# Abort safety guard: never run against production data/app.db unless ALLOW_PROD_DB=1
+resolved_db = os.path.abspath(os.environ.get("DB_PATH", STAGING_DB))
+prod_db = os.path.abspath(os.path.join(ROOT_DIR, "data", "app.db"))
+if resolved_db == prod_db and os.environ.get("ALLOW_PROD_DB") != "1":
+    sys.exit(f"CRITICAL SAFETY ABORT: Script attempted to run against production database ({resolved_db}). Set ALLOW_PROD_DB=1 to override.")
+
+import logging
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 STAGING_NAMESPACE = "v2_verbatim"
 os.environ["PINECONE_NAMESPACE"] = STAGING_NAMESPACE
 

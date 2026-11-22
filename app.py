@@ -5,6 +5,7 @@ import json
 import base64
 import asyncio
 import time
+import traceback
 from collections import defaultdict
 from datetime import datetime
 import uuid
@@ -33,6 +34,10 @@ import pdf_parser
 from pdf_parser import extract_chunks_from_pdf_stream
 import structlog
 import logging
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 from guardrails import check_input_guardrails, SAFE_CANNED_RESPONSE
 
 structlog.configure(
@@ -62,8 +67,62 @@ PINECONE_HOST = os.getenv("PINECONE_INDEX_HOST", PINECONE_INDEX_HOST)
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///data/app.db")
 MIN_SCORE = float(os.getenv("MIN_SCORE", "0.48"))
+MIN_RERANK_SCORE = float(os.getenv("MIN_RERANK_SCORE", "0.01"))
+PARTIAL_CUTOFF = float(os.getenv("PARTIAL_CUTOFF", "0.35"))
 PINECONE_TOP_K = int(os.getenv("PINECONE_TOP_K", "18"))
 RERANK_TOP_K = int(os.getenv("RERANK_TOP_K", "6"))
+FALLBACK_BANNER = "> **Note:** Not found in your uploaded ICAI study material — this answer uses general knowledge. Please verify against the official module before using it in an exam.\n\n"
+
+GREETING_PATTERNS = {
+    "hello": re.compile(r'^(?:hi|hello|hey|namaste|good\s+(?:morning|afternoon|evening)|greetings)[\s!.,?]*$', re.IGNORECASE),
+    "thanks": re.compile(r'^(?:thanks|thank\s+you|thank\s+you\s+so\s+much|thanks\s+a\s+lot|thx)[\s!.,?]*$', re.IGNORECASE),
+    "bye": re.compile(r'^(?:bye|goodbye|see\s+you|cya|take\s+care)[\s!.,?]*$', re.IGNORECASE),
+    "ok": re.compile(r'^(?:ok|okay|got\s+it|understood|noted|alright)[\s!.,?]*$', re.IGNORECASE)
+}
+
+STATUTORY_SYLLABUS_TERMS = {
+    "section", "sec", "act", "law", "tax", "gst", "cgst", "sgst", "igst",
+    "income", "debenture", "share", "audit", "cost", "standard", "ind as",
+    "as ", "sa ", "rule", "provision", "buy-back", "buy back", "consideration",
+    "contract", "company", "companies", "balance sheet", "p&l", "ratio",
+    "depreciation", "goodwill", "amalgamation", "dividend", "director", "board",
+    "meeting", "resolution", "capital", "reserve", "penalty", "appeal", "tribunal"
+}
+
+def is_pure_greeting(text: str) -> Tuple[bool, str]:
+    cleaned = (text or "").strip()
+    words = cleaned.split()
+    if not words or len(words) > 4:
+        return False, ""
+    text_lower = cleaned.lower()
+    for term in STATUTORY_SYLLABUS_TERMS:
+        if term in text_lower:
+            return False, ""
+    if GREETING_PATTERNS["hello"].search(cleaned):
+        return True, "Hello! How can I help you with your CA, CS, or CMA exam preparation today?"
+    if GREETING_PATTERNS["thanks"].search(cleaned):
+        return True, "You're very welcome! Feel free to ask if you have any questions from your ICAI study material."
+    if GREETING_PATTERNS["bye"].search(cleaned):
+        return True, "Goodbye and best of luck with your studies! Come back whenever you need help."
+    if GREETING_PATTERNS["ok"].search(cleaned):
+        return True, "Glad to help! Let me know whenever you'd like to practice or have another query."
+    return False, ""
+
+REFERENTIAL_FOLLOWUP_PATTERNS = [
+    re.compile(r'^(?:explain|elaborate|simplify|summarize|clarify|rephrase|repeat)\s+(?:again|more|this|that|further|it)?\b', re.IGNORECASE),
+    re.compile(r'^(?:give|show|provide)\s+(?:an?\s+)?(?:example|illustration|case|practical)\b', re.IGNORECASE),
+    re.compile(r'^(?:what\s+about|how\s+about|and\s+what\s+about|what\s+if)\b', re.IGNORECASE),
+    re.compile(r'^(?:why\s+so|can\s+you\s+explain|tell\s+me\s+more|break\s+it\s+down)\b', re.IGNORECASE),
+    re.compile(r'^(?:is\s+there\s+any\s+(?:exception|limit|proviso|condition))\b', re.IGNORECASE),
+    re.compile(r'^(?:in\s+simple\s+words|in\s+layman\s+terms|more\s+details|continue)\b', re.IGNORECASE),
+]
+
+def is_referential_followup(text: str) -> bool:
+    cleaned = (text or "").strip()
+    words = cleaned.split()
+    if not words or len(words) > 8:
+        return False
+    return any(p.search(cleaned) for p in REFERENTIAL_FOLLOWUP_PATTERNS)
 
 env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 if os.path.exists(env_path):
@@ -77,8 +136,16 @@ if os.path.exists(env_path):
                     PINECONE_KEY = line.split("=", 1)[1].strip().strip('"').strip("'")
                 elif line.startswith("PINECONE_INDEX_HOST="):
                     PINECONE_HOST = line.split("=", 1)[1].strip().strip('"').strip("'")
+                elif line.startswith("PINECONE_NAMESPACE="):
+                    os.environ["PINECONE_NAMESPACE"] = line.split("=", 1)[1].strip().strip('"').strip("'")
+                elif line.startswith("PINECONE_NAMESPACE_PREFIX="):
+                    os.environ["PINECONE_NAMESPACE_PREFIX"] = line.split("=", 1)[1].strip().strip('"').strip("'")
+                elif line.startswith("LOCAL_RAG_FALLBACK="):
+                    os.environ["LOCAL_RAG_FALLBACK"] = line.split("=", 1)[1].strip().strip('"').strip("'")
                 elif line.startswith("ADMIN_PASSWORD="):
                     ADMIN_PASSWORD = line.split("=", 1)[1].strip().strip('"').strip("'")
+                elif line.startswith("DB_PATH="):
+                    os.environ["DB_PATH"] = line.split("=", 1)[1].strip().strip('"').strip("'")
                 elif line.startswith("DATABASE_URL="):
                     DATABASE_URL = line.split("=", 1)[1].strip().strip('"').strip("'")
                 elif line.startswith("MIN_SCORE="):
@@ -250,7 +317,61 @@ async def chat_endpoint(
     if not user_text and not image_b64:
         raise HTTPException(status_code=400, detail="Please provide a message or upload an image/document.")
 
-    # 0. Check for YouTube / Teaching Lecture Video link
+    # Determine whether client requested SSE streaming early
+    user_agent = request.headers.get("user-agent", "").lower()
+    accept_hdr = request.headers.get("accept", "").lower()
+    is_curl = "curl" in user_agent
+    accepts_sse = "text/event-stream" in accept_hdr
+    explicit_stream = (stream or "").strip().lower() in ("true", "1", "yes") if stream is not None else None
+    explicit_no_stream = (stream or "").strip().lower() in ("false", "0", "no") if stream is not None else False
+    is_test_client = user_agent == "testclient"
+
+    is_streaming = (
+        (explicit_stream is True)
+        or accepts_sse
+        or is_curl
+        or (explicit_stream is None and not explicit_no_stream and not is_test_client and "application/json" not in accept_hdr)
+    )
+
+    # 0. Fast greetings & conversational short-circuit (bypasses Pinecone/FTS/FlashRank)
+    is_greeting, greeting_reply = is_pure_greeting(user_text)
+    if is_greeting and not image_b64:
+        if is_streaming:
+            async def greeting_stream():
+                yield f"data: {json.dumps({'event': 'status', 'message': 'Ready'})}\n\n"
+                yield f"data: {json.dumps({'token': greeting_reply})}\n\n"
+                yield f"data: {json.dumps({'event': 'meta', 'source_mode': 'greeting', 'retrieval_mode': 'greeting', 'top_score': 1.0})}\n\n"
+            return StreamingResponse(
+                greeting_stream(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no"
+                }
+            )
+        else:
+            try:
+                db.log_chat_interaction(
+                    timestamp=datetime.now().isoformat(),
+                    course=c_norm,
+                    level=l_norm,
+                    question=user_text,
+                    answer_preview=greeting_reply[:200],
+                    source="greeting",
+                    top_score=1.0,
+                    retrieval_ok=True,
+                    model_used="canned_greeting",
+                    response_time_ms=5,
+                    retrieved_chunks="",
+                    reranked=0,
+                    retrieval_mode="greeting"
+                )
+            except Exception as log_err:
+                logger.warning("Chat log warning", error=str(log_err))
+            return {"reply": greeting_reply, "source_mode": "greeting"}
+
+    # Check for YouTube / Teaching Lecture Video link
     client_ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else "unknown")
     effective_session = session_id or client_ip
     youtube_id = video_service.extract_youtube_video_id(user_text)
@@ -324,36 +445,29 @@ async def chat_endpoint(
         )
         user_text = f"{lecture_ctx}Student's Doubt: {user_text}"
 
-    # 1. Retrieval query building
+    # 1. Retrieval query building with Follow-up Drift Prevention
     search_query = user_text
     if image_b64 and len(user_text.split()) < 4:
         extracted_question = await ai.extract_question_from_image(image_b64, mime_type=mime_type)
         if extracted_question:
             search_query = f"{user_text} {extracted_question}".strip()
-    elif parsed_history and len(user_text.split()) < 10:
-        last_user_turn = ""
-        for item in reversed(parsed_history):
-            if item.get("role") in ["user", "student"]:
-                last_user_turn = item.get("text") or item.get("content") or ""
-                break
-        if last_user_turn:
-            search_query = f"{last_user_turn} {user_text}".strip()
-
-    # Determine whether client requested SSE streaming
-    user_agent = request.headers.get("user-agent", "").lower()
-    accept_hdr = request.headers.get("accept", "").lower()
-    is_curl = "curl" in user_agent
-    accepts_sse = "text/event-stream" in accept_hdr
-    explicit_stream = (stream or "").strip().lower() in ("true", "1", "yes") if stream is not None else None
-    explicit_no_stream = (stream or "").strip().lower() in ("false", "0", "no") if stream is not None else False
-    is_test_client = user_agent == "testclient"
-
-    is_streaming = (
-        (explicit_stream is True)
-        or accepts_sse
-        or is_curl
-        or (explicit_stream is None and not explicit_no_stream and not is_test_client and "application/json" not in accept_hdr)
-    )
+    elif parsed_history and is_referential_followup(user_text):
+        # Anchor to the last substantive query (not previous follow-ups) from the last 4-6 user turns
+        substantive_anchor = ""
+        user_turns = [
+            item.get("text") or item.get("content") or ""
+            for item in parsed_history
+            if item.get("role") in ["user", "student"]
+        ]
+        for past_text in reversed(user_turns[-6:]):
+            if not is_referential_followup(past_text):
+                is_g, _ = is_pure_greeting(past_text)
+                if not is_g and len(past_text.split()) >= 3:
+                    substantive_anchor = past_text.strip()
+                    break
+        if substantive_anchor:
+            search_query = f"{substantive_anchor} {user_text}".strip()
+            logger.info("Follow-up anchored to substantive query", anchor=substantive_anchor[:50], followup=user_text)
 
     if is_streaming:
         async def chat_sse_stream():
@@ -361,10 +475,6 @@ async def chat_endpoint(
             # Event 1: Immediate notification to the student
             yield f"data: {json.dumps({'event': 'status', 'message': 'Searching knowledge base...'})}\n\n"
 
-            # RAG Pipeline: Retrieve top-5 from Pinecone (cosine similarity) with TF-IDF fallback.
-            # NOTE: Local cross-encoder reranker was removed to prevent OOM on 512MB containers.
-            # The lightweight pass-through reranker in reranker.py applies MIN_SCORE + top-k sorting.
-            # To restore high-precision reranking, integrate Jina/Cohere Rerank API in reranker.py.
             ns = syllabus.namespace(c_norm, l_norm)
             candidate_chunks: List[Dict[str, Any]] = []
             stream_chunks: List[Dict[str, Any]] = []
@@ -377,16 +487,25 @@ async def chat_endpoint(
                             query=search_query,
                             cloud_store=cloud_store,
                             namespace=ns,
-                            top_k=PINECONE_TOP_K
+                            level=l_norm,
+                            top_k=PINECONE_TOP_K,
+                            db_path=db.get_db_path()
                         ),
-                        timeout=7.0
+                        timeout=25.0
                     )
                     candidate_chunks = list(raw_chunks)
                 except Exception as e:
-                    logger.warning("Hybrid search notice, checking local knowledge fallback", namespace=ns, error=str(e))
+                    logger.warning(
+                        "Hybrid search notice, checking local knowledge fallback",
+                        namespace=ns,
+                        error_type=type(e).__name__,
+                        error=repr(e),
+                        traceback=traceback.format_exc()
+                    )
                     retrieval_ok = False
 
-                if not candidate_chunks:
+                local_rag_fallback_enabled = os.getenv("LOCAL_RAG_FALLBACK", "false").lower() in ("true", "1", "yes")
+                if not candidate_chunks and local_rag_fallback_enabled:
                     try:
                         local_results = local_rag.search(search_query, top_k=PINECONE_TOP_K)
                         for lr in local_results:
@@ -409,14 +528,39 @@ async def chat_endpoint(
                             query=search_query,
                             chunks=candidate_chunks,
                             top_k=RERANK_TOP_K,
-                            min_score=MIN_SCORE
+                            min_rerank_score=MIN_RERANK_SCORE
                         )
                     except Exception as r_err:
                         logger.warning("Reranker warning", error=str(r_err))
                         stream_chunks = [c for c in candidate_chunks if c.get("score", 0.0) >= MIN_SCORE][:RERANK_TOP_K]
 
+            top_rerank_score = max([float(c.get("rerank_score", 0.0)) for c in stream_chunks], default=0.0)
+            top_score = top_rerank_score
+            if not stream_chunks:
+                if not candidate_chunks:
+                    source_mode = "retrieval_error"
+                    retrieval_mode = "retrieval_error"
+                else:
+                    source_mode = "fallback"
+                    retrieval_mode = "fallback"
+            elif top_rerank_score < MIN_RERANK_SCORE:
+                source_mode = "fallback"
+                retrieval_mode = "fallback"
+            elif top_rerank_score < PARTIAL_CUTOFF:
+                source_mode = "partial"
+                retrieval_mode = "partial"
+            else:
+                source_mode = "material"
+                retrieval_mode = "material"
+
+            if ai.circuit_breaker.current_state == "open":
+                source_mode = "circuit_breaker"
+                retrieval_mode = "circuit_breaker"
+
             if stream_chunks:
                 yield f"data: {json.dumps({'event': 'status', 'message': f'Found {len(stream_chunks)} relevant excerpts. Formulating answer...'})}\n\n"
+            elif source_mode == "fallback":
+                yield f"data: {json.dumps({'token': FALLBACK_BANNER})}\n\n"
 
             # 3. Stream tokens from LLM
             collected_tokens = []
@@ -439,14 +583,23 @@ async def chat_endpoint(
 
             full_reply = "".join(collected_tokens)
             cleaned = clean_student_reply(full_reply)
-            top_score = max([c.get("score", 0.0) for c in stream_chunks], default=0.0)
-            retrieval_mode = "material" if stream_chunks else "general"
+            if (
+                source_mode == "fallback"
+                and cleaned != FALLBACK_DEMAND_MESSAGE
+                and not cleaned.startswith(FALLBACK_BANNER.strip()[:30])
+                and ai.circuit_breaker.current_state != "open"
+            ):
+                cleaned = FALLBACK_BANNER + cleaned
 
             if is_debug:
                 debug_info = {
+                    "source_mode": source_mode,
                     "retrieval_mode": retrieval_mode,
                     "source": "material" if stream_chunks else "general",
-                    "top_score": top_score,
+                    "top_score": top_rerank_score,
+                    "top_rerank_score": top_rerank_score,
+                    "model_used": ai.last_model_used,
+                    "candidate_count": len(candidate_chunks),
                     "reranked": bool(reranker.is_available() and len(candidate_chunks) > 0),
                     "chunks_count": len(stream_chunks),
                     "chunks": [
@@ -457,7 +610,8 @@ async def chat_endpoint(
                             "subject": c.get("subject"),
                             "dense_score": float(c.get("score", 0.0)),
                             "rerank_score": float(c.get("rerank_score", c.get("score", 0.0))),
-                            "snippet": (c.get("content") or c.get("text") or "")[:300]
+                            "snippet": (c.get("content") or c.get("text") or "")[:300],
+                            "content": (c.get("content") or c.get("text") or "")
                         }
                         for c in stream_chunks
                     ]
@@ -465,7 +619,8 @@ async def chat_endpoint(
                 yield f"data: {json.dumps({'event': 'debug', 'debug': debug_info})}\n\n"
 
             # 4. Final completion event
-            yield f"data: {json.dumps({'event': 'done', 'reply': cleaned})}\n\n"
+            yield f"data: {json.dumps({'event': 'done', 'reply': cleaned, 'source_mode': source_mode})}\n\n"
+            yield f"data: {json.dumps({'event': 'meta', 'source_mode': source_mode, 'retrieval_mode': retrieval_mode, 'top_score': round(top_score, 4)})}\n\n"
 
             # 5. Background log interaction
             try:
@@ -522,16 +677,25 @@ async def chat_endpoint(
                     query=search_query,
                     cloud_store=cloud_store,
                     namespace=ns,
-                    top_k=PINECONE_TOP_K
+                    level=l_norm,
+                    top_k=PINECONE_TOP_K,
+                    db_path=db.get_db_path()
                 ),
-                timeout=7.0
+                timeout=25.0
             )
             candidate_chunks = list(raw_chunks)
         except Exception as e:
-            logger.warning("Hybrid search notice, checking local knowledge fallback", namespace=ns, error=str(e))
+            logger.warning(
+                "Hybrid search notice, checking local knowledge fallback",
+                namespace=ns,
+                error_type=type(e).__name__,
+                error=repr(e),
+                traceback=traceback.format_exc()
+            )
             retrieval_ok = False
 
-        if not candidate_chunks:
+        local_rag_fallback_enabled = os.getenv("LOCAL_RAG_FALLBACK", "false").lower() in ("true", "1", "yes")
+        if not candidate_chunks and local_rag_fallback_enabled:
             try:
                 local_results = local_rag.search(search_query, top_k=PINECONE_TOP_K)
                 for lr in local_results:
@@ -554,11 +718,34 @@ async def chat_endpoint(
                     query=search_query,
                     chunks=candidate_chunks,
                     top_k=RERANK_TOP_K,
-                    min_score=MIN_SCORE
+                    min_rerank_score=MIN_RERANK_SCORE
                 )
             except Exception as r_err:
                 logger.warning("Reranker warning", error=str(r_err))
                 chunks = [c for c in candidate_chunks if c.get("score", 0.0) >= MIN_SCORE][:RERANK_TOP_K]
+
+    top_rerank_score = max([float(c.get("rerank_score", 0.0)) for c in chunks], default=0.0)
+    top_score = top_rerank_score
+    if not chunks:
+        if not candidate_chunks:
+            source_mode = "retrieval_error"
+            retrieval_mode = "retrieval_error"
+        else:
+            source_mode = "fallback"
+            retrieval_mode = "fallback"
+    elif top_rerank_score < MIN_RERANK_SCORE:
+        source_mode = "fallback"
+        retrieval_mode = "fallback"
+    elif top_rerank_score < PARTIAL_CUTOFF:
+        source_mode = "partial"
+        retrieval_mode = "partial"
+    else:
+        source_mode = "material"
+        retrieval_mode = "material"
+
+    if ai.circuit_breaker.current_state == "open":
+        source_mode = "circuit_breaker"
+        retrieval_mode = "circuit_breaker"
 
     try:
         res = await ai.get_response(
@@ -578,8 +765,6 @@ async def chat_endpoint(
         )
 
     resp_time = round(time.time() - start_t, 3)
-    top_score = max([c.get("score", 0.0) for c in chunks], default=0.0)
-    retrieval_mode = res.get("source", "material" if chunks else "general")
 
     try:
         resp_time_ms = int(resp_time * 1000)
@@ -601,7 +786,7 @@ async def chat_endpoint(
             level=l_norm,
             question=user_text or search_query,
             answer_preview=answer_preview,
-            source=res.get("source", "general"),
+            source=source_mode,
             top_score=res.get("top_score", top_score),
             retrieval_ok=retrieval_ok,
             model_used=res.get("model_used", ""),
@@ -614,13 +799,29 @@ async def chat_endpoint(
         logger.warning("Chat log warning", error=str(log_err))
 
     cleaned_reply = clean_student_reply(res["reply"])
-    response_payload = {"reply": cleaned_reply}
+    if (
+        source_mode == "fallback"
+        and cleaned_reply != FALLBACK_DEMAND_MESSAGE
+        and not cleaned_reply.startswith(FALLBACK_BANNER.strip()[:30])
+        and ai.circuit_breaker.current_state != "open"
+        and res.get("source") != "circuit_breaker"
+    ):
+        cleaned_reply = FALLBACK_BANNER + cleaned_reply
+
+    response_payload = {
+        "reply": cleaned_reply,
+        "source_mode": source_mode
+    }
 
     if is_debug:
         response_payload["debug"] = {
+            "source_mode": source_mode,
             "retrieval_mode": retrieval_mode,
-            "source": res.get("source", "general"),
-            "top_score": float(res.get("top_score", top_score)),
+            "source": source_mode,
+            "top_score": float(top_rerank_score),
+            "top_rerank_score": float(top_rerank_score),
+            "model_used": res.get("model_used", ""),
+            "candidate_count": len(candidate_chunks),
             "reranked": bool(reranker.is_available() and len(candidate_chunks) > 0),
             "chunks_count": len(chunks),
             "chunks": [
@@ -631,7 +832,8 @@ async def chat_endpoint(
                     "subject": c.get("subject"),
                     "dense_score": float(c.get("score", 0.0)),
                     "rerank_score": float(c.get("rerank_score", c.get("score", 0.0))),
-                    "snippet": (c.get("content") or c.get("text") or "")[:300]
+                    "snippet": (c.get("content") or c.get("text") or "")[:300],
+                    "content": (c.get("content") or c.get("text") or "")
                 }
                 for c in chunks
             ]

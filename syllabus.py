@@ -100,16 +100,21 @@ def normalize_level(course: str, level: str) -> str:
     norm_c = normalize_course(course)
     levels = SYLLABUS.get(norm_c, {})
     l = (level or "").strip().lower().replace("_", " ").replace("-", " ")
+    for prefix in ["ca ", "cs ", "cma "]:
+        if l.startswith(prefix):
+            l = l[len(prefix):].strip()
     for valid_lvl in levels.keys():
         if l == valid_lvl.lower().replace("_", " ").replace("-", " "):
             return valid_lvl
     return (level or "").strip()
 
+PINECONE_NAMESPACE_PREFIX = os.getenv("PINECONE_NAMESPACE_PREFIX", "").strip()
+
 def namespace(course: str, level: str) -> str:
     """
     Returns normalized Pinecone vector store namespace, respecting PINECONE_NAMESPACE override if set.
     Examples:
-        namespace('CA', 'Foundation') -> 'ca-foundation'
+        namespace('CA', 'Foundation') -> 'ca-foundation' (or 'v2-ca-foundation' if prefix is 'v2-')
         namespace('CA', 'Inter') -> 'ca-inter'
         namespace('CA', 'Final') -> 'ca-final'
         namespace('CS', 'Executive') -> 'cs-executive'
@@ -117,9 +122,14 @@ def namespace(course: str, level: str) -> str:
     override = os.getenv("PINECONE_NAMESPACE", "").strip()
     if override:
         return override
+    prefix = os.getenv("PINECONE_NAMESPACE_PREFIX", "").strip()
     c_clean = (course or "").strip().lower().replace("_", "-").replace(" ", "-")
     l_clean = (level or "").strip().lower().replace("_", "-").replace(" ", "-")
-    return f"{c_clean}-{l_clean}"
+    if l_clean.startswith(f"{c_clean}-"):
+        base_ns = l_clean
+    else:
+        base_ns = f"{c_clean}-{l_clean}"
+    return f"{prefix}{base_ns}" if prefix else base_ns
 
 def is_valid_course_level(course: str, level: str) -> bool:
     """Validates whether a course and level pair exists in SYLLABUS."""

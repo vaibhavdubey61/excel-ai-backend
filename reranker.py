@@ -21,7 +21,9 @@ logger = structlog.get_logger("excel_ai.reranker")
 
 RERANKER_ENABLED = os.getenv("RERANKER_ENABLED", "true").strip().lower() in ("true", "1", "yes")
 RERANKER_PROVIDER = os.getenv("RERANKER_PROVIDER", "local").strip().lower()
-DEFAULT_MODEL_NAME = os.getenv("RERANKER_MODEL_NAME", "ms-marco-TinyBERT-L-2-v2")
+DEFAULT_MODEL_NAME = os.getenv("FLASHRANK_MODEL", os.getenv("RERANKER_MODEL_NAME", "ms-marco-TinyBERT-L-2-v2"))
+MIN_RERANK_SCORE = float(os.getenv("MIN_RERANK_SCORE", "0.01"))
+FLASHRANK_MAX_LENGTH = int(os.getenv("FLASHRANK_MAX_LENGTH", "512"))
 
 
 class CrossEncoderReranker:
@@ -33,13 +35,19 @@ class CrossEncoderReranker:
         self.enabled = RERANKER_ENABLED
         self.provider = RERANKER_PROVIDER
         self.model_name = DEFAULT_MODEL_NAME
+        self.min_rerank_score = MIN_RERANK_SCORE
+        self.max_length = FLASHRANK_MAX_LENGTH
         self._local_ranker = None
 
         if self.enabled and self.provider == "local":
             try:
                 from flashrank import Ranker
-                self._local_ranker = Ranker(model_name=self.model_name, cache_dir=os.path.join(os.path.expanduser("~"), ".cache", "flashrank"))
-                logger.info("FlashRank local CPU reranker loaded successfully", model=self.model_name)
+                self._local_ranker = Ranker(
+                    model_name=self.model_name,
+                    cache_dir=os.path.join(os.path.expanduser("~"), ".cache", "flashrank"),
+                    max_length=self.max_length
+                )
+                logger.info("FlashRank local CPU reranker loaded successfully", model=self.model_name, max_length=self.max_length)
             except Exception as e:
                 logger.warning("FlashRank initialization notice, will use score-passthrough fallback", error=str(e))
                 self._local_ranker = None
@@ -60,26 +68,31 @@ class CrossEncoderReranker:
         chunks: List[Dict[str, Any]],
         top_k: int = 6,
         min_score: Optional[float] = None,
+        min_rerank_score: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         """
         Reranks retrieved candidate chunks using the configured provider.
-        Falls back gracefully to original vector similarity ordering if reranker is unavailable.
+        Does NOT pre-filter candidates before reranking so fusion candidates are evaluated.
+        Filters by min_rerank_score after reranking.
         """
         if not chunks:
             return []
 
-        # Filter initial pool by min_score if provided
-        filtered_chunks = list(chunks)
-        if min_score is not None:
-            filtered_chunks = [
-                c for c in filtered_chunks
-                if float(c.get("score", c.get("relevance_score", 0.0))) >= min_score
-            ]
-        if not filtered_chunks:
-            return []
+        # Defensively filter out any junk/TOC chunks from candidate pool
+        from hybrid_search import is_toc_or_junk_chunk
+        clean_chunks = []
+        for c in chunks:
+            doc_name = c.get("doc_name") or c.get("source_file") or ""
+            content = c.get("content") or c.get("text") or ""
+            is_junk, reason = is_toc_or_junk_chunk(doc_name, content)
+            if not is_junk:
+                clean_chunks.append(c)
+
+        filtered_chunks = clean_chunks
+        threshold = min_rerank_score if min_rerank_score is not None else self.min_rerank_score
 
         if not self.enabled or not query:
-            return self._passthrough_sort(filtered_chunks, top_k)
+            return self._passthrough_sort(filtered_chunks, top_k, threshold)
 
         # Provider 1: Local FlashRank
         if self.provider == "local" and self._local_ranker is not None:
@@ -100,6 +113,9 @@ class CrossEncoderReranker:
                     orig_chunk["reranked"] = True
                     reranked_chunks.append(orig_chunk)
 
+                if threshold > 0.0:
+                    reranked_chunks = [c for c in reranked_chunks if float(c.get("rerank_score", 0.0)) >= threshold]
+
                 result = reranked_chunks[:top_k]
                 logger.info(
                     "Local FlashRank reranker applied",
@@ -111,7 +127,7 @@ class CrossEncoderReranker:
                 return result
             except Exception as e:
                 logger.warning("FlashRank rerank error, falling back to vector score ordering", error=str(e))
-                return self._passthrough_sort(filtered_chunks, top_k)
+                return self._passthrough_sort(filtered_chunks, top_k, threshold)
 
         # Provider 2: Cohere Rerank API
         if self.provider == "cohere":
@@ -142,6 +158,8 @@ class CrossEncoderReranker:
                                 orig_chunk["rerank_score"] = float(res["relevance_score"])
                                 orig_chunk["reranked"] = True
                                 reranked_chunks.append(orig_chunk)
+                            if threshold > 0.0:
+                                reranked_chunks = [c for c in reranked_chunks if float(c.get("rerank_score", 0.0)) >= threshold]
                             return reranked_chunks[:top_k]
                 except Exception as cohere_err:
                     logger.warning("Cohere API rerank warning, falling back to passthrough", error=str(cohere_err))
@@ -175,14 +193,16 @@ class CrossEncoderReranker:
                                 orig_chunk["rerank_score"] = float(res["relevance_score"])
                                 orig_chunk["reranked"] = True
                                 reranked_chunks.append(orig_chunk)
+                            if threshold > 0.0:
+                                reranked_chunks = [c for c in reranked_chunks if float(c.get("rerank_score", 0.0)) >= threshold]
                             return reranked_chunks[:top_k]
                 except Exception as jina_err:
                     logger.warning("Jina API rerank warning, falling back to passthrough", error=str(jina_err))
 
         # Default Fallback: Score Passthrough
-        return self._passthrough_sort(filtered_chunks, top_k)
+        return self._passthrough_sort(filtered_chunks, top_k, threshold)
 
-    def _passthrough_sort(self, chunks: List[Dict[str, Any]], top_k: int) -> List[Dict[str, Any]]:
+    def _passthrough_sort(self, chunks: List[Dict[str, Any]], top_k: int, min_rerank_score: Optional[float] = None) -> List[Dict[str, Any]]:
         """Sorts by upstream dense/TF-IDF score."""
         sorted_chunks = sorted(
             chunks,
@@ -193,6 +213,8 @@ class CrossEncoderReranker:
             if "rerank_score" not in c:
                 c["rerank_score"] = float(c.get("score", c.get("relevance_score", 0.0)))
             c["reranked"] = False
+        if min_rerank_score is not None and min_rerank_score > 0.0:
+            sorted_chunks = [c for c in sorted_chunks if float(c.get("rerank_score", 0.0)) >= min_rerank_score]
         return sorted_chunks[:top_k]
 
 
@@ -209,10 +231,17 @@ async def rerank(
     query: str,
     chunks: List[Dict[str, Any]],
     top_k: int = 6,
-    min_score: float = 0.48
+    min_score: Optional[float] = None,
+    min_rerank_score: Optional[float] = None
 ) -> List[Dict[str, Any]]:
     """Module-level convenience function for reranking chunks."""
-    return await get_reranker().rerank(query=query, chunks=chunks, top_k=top_k, min_score=min_score)
+    return await get_reranker().rerank(
+        query=query,
+        chunks=chunks,
+        top_k=top_k,
+        min_score=min_score,
+        min_rerank_score=min_rerank_score
+    )
 
 def is_available() -> bool:
     """Module-level convenience function for checking reranker readiness."""

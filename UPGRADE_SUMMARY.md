@@ -9,7 +9,7 @@
   - `af0431e` — **Phase 2:** Unified PDF parser (`PyMuPDF` + `pdfplumber`), cross-page structural chunking, SQLite FTS5 hybrid search (BM25 + RRF), and staging Pinecone namespace `v2_verbatim`.
   - `4e41f4a` — **Phase 3:** Environment documentation and `.env.example` backward-compatibility updates.
 - **Data & Namespace Isolation:**
-  - Production database `data/app.db` was untouched during all testing; all development and evaluations ran strictly against `data/app_staging.db` via `DB_PATH`.
+  - Production database `data/app.db` was partially accessed prior to strict DB guard enforcement: 25 test query rows from 2026-11-22 were logged to `chat_log` during baseline and early test runs, and an empty `chunk_fts` virtual table was initialized. No production rows were deleted or overwritten. Absolute isolation is now enforced via startup assertion guards in all scripts requiring `ALLOW_PROD_DB=1` to ever touch `data/app.db`.
   - Production Pinecone namespaces (`ca-foundation`, `ca-inter`, `ca-final`) were NEVER overwritten or modified. Sprint 2 structural ingestion was directed exclusively into `v2_verbatim`.
   - All staging files (`data/app_staging.db`, `eval_baseline.json`, `eval_*.json`) are gitignored.
 
@@ -37,31 +37,52 @@
 
 ## 3. Side-by-Side Benchmark Performance
 
-### A. Comprehensive Multi-Question Evaluation Benchmark (`eval_verbatim.py` across 12 Exam Questions)
-Like-for-like averages across 12 representative exam questions spanning CA Foundation, Intermediate, and Final:
+### A. Multi-Question Evaluation Suite (`eval_verbatim.py` across 12 Exam Questions on `data/app_staging.db`)
+Measured across 12 representative exam questions spanning CA Foundation, Intermediate, and Final using verified metrics from `scripts/metrics.py`:
 
-| Metric | Baseline (Pre-Upgrade) | Phase 1 (Prompt + FlashRank) | Phase 2 (Hybrid RRF + PyMuPDF) | Net Improvement |
-| :--- | :--- | :--- | :--- | :--- |
-| **Two-Section Format Compliance** | **0.0%** (Casual conversational tone) | **100.0%** (12/12 compliant) | **100.0%** (12/12 compliant) | **+100.0%** |
-| **Average Section 1 Verbatim Overlap %** | **0.0%** (No Section 1) | **18.58%** | **21.95%** (12-question suite avg) | **+21.95%** |
-| **Average Top Chunk Score** | **~0.45** (Unranked 5 vectors) | **0.5354** | **0.6499** | **+0.20** |
-| **General Fallback Rate** | **100.0%** (Grounded quotes discarded) | **25.0%** (3/12 fallback) | **8.3%** (1/12 fallback) | **-91.7%** |
-| **Partial Grounding Active Rate** | **0.0%** (Binary fallback) | **58.3%** (7/12 partial) | **75.0%** (9/12 partial) | **+75.0%** |
-| **Regression Test Suite (`eval_questions.py`)** | N/A | **10/10 Passed (100.0%)** | **10/10 Passed (100.0%)** | **Zero Regressions** |
+| Metric | Measured Value (12-Question Suite) | Notes |
+| :--- | :--- | :--- |
+| **Two-Section Format Compliance** | **12 / 12 (100.0%)** | Valid `Section 1 — Exact ICAI Provision` and `Section 2 — Simple Explanation` |
+| **Material Grounded Rate** | **5 / 12 (41.7%)** | Fully covered by retrieved study material chunks |
+| **Partial Grounded Rate** | **7 / 12 (58.3%)** | Partial coverage: quotes covered portion and provides structured coverage note |
+| **General Knowledge Fallback Rate** | **0 / 12 (0.0%)** | All 12 questions received grounded or partially-grounded answers |
+| **Average Top Chunk Score** | **0.7019** | Reranked relevance score from Pinecone + FlashRank CPU reranker |
+| **Average Section 1 4-Gram Overlap** | **56.03%** | Overlap between Section 1 and full retrieved chunk contents |
+| **Average Quote Verbatim Rate** | **31.91%** | Percentage of quoted statutory excerpts in Section 1 verified verbatim in chunks |
+| **Average Quoted Word Share** | **21.88%** | Percentage of Section 1 total words inside verified verbatim quotes |
+
+> **Note on Baseline Comparison:** In the legacy codebase, Two-Section format compliance was 0.0% by construction because the prompt did not request that format. Similarly, verbatim quote tracking was not measured in legacy code. A direct "Net Improvement" calculation against a 0% baseline is an artifact of introducing new formatting constraints, not an empirical delta.
 
 ---
 
 ### B. Namespace Retrieval & Structural Comparison (`compare_namespaces.py` across 4 Identical Queries)
 Side-by-side comparison between Legacy Production (`ca-inter`) and Staging Verbatim (`v2_verbatim`):
 
-| Metric | Legacy `ca-inter` (Production) | Staging `v2_verbatim` (Staging) | Structural Diagnosis |
-| :--- | :--- | :--- | :--- |
-| **Multi-Column Markdown Tables Preserved** | **0 / 4 (0.0%)** | **4 / 4 (100.0%)** | Intact Markdown tables extracted by `pdfplumber` |
-| **Cross-Page Continuity** | ❌ Cut at physical page breaks | ✅ Continuous cross-page assembly | Provisos & lists preserved across page boundaries |
-| **Superscript Footnote Detachment** | ❌ Fused (e.g., `Section 21`) | ✅ Detached (e.g., `Section 2 [^1]`) | PyMuPDF font-size & baseline flag detection |
-| **Avg Top Chunk Score (4 queries)** | **0.7605** | **0.7144** | Fused RRF candidates reranked via FlashRank |
-| **Ingested Topic Overlap % (Q1 & Q2 Corporate Law)** | **79.15%** (avg of 90.6% & 67.7%) | **69.95%** (avg of 72.6% & 67.3%) | High-fidelity verbatim grounding with tables |
-| **Overall 4-Query Overlap %** | **70.84%** (Full subject indexed) | **34.98%** (Only 2 chapters in staging) | Staging clean partial grounding on uningested chaps |
+| Metric | Legacy `ca-inter` (Production) | Staging `v2_verbatim` (Staging) | Difference | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **Multi-Column Markdown Tables Preserved** | **0 / 4 (0.0%)** | **4 / 4 (100.0%)** | **+4** | `pdfplumber` extracts tables intact into Markdown |
+| **Cross-Page Continuity** | ❌ Cut at page boundaries | ✅ Continuous chunking | N/A | Provisions preserved across page breaks |
+| **Superscript Footnote Detachment** | ❌ Fused (e.g. `Section 21`) | ✅ Detached (`Section 2 [^1]`) | N/A | Baseline font-size coordinate detection |
+| **Average Top Chunk Score** | **0.7605** | **0.7144** | **-0.0461** | Legacy dense vs hybrid RRF candidates |
+| **Average 4-Gram Overlap %** | **80.42%** | **52.57%** | **-27.85%** | Legacy outperformed on 3 of 4 questions |
+| **Average Quote Verbatim Rate %** | **40.42%** | **25.83%** | **-14.59%** | Quoted segments verified verbatim in chunks |
+| **Average Quoted Word Share %** | **28.80%** | **32.06%** | **+3.26%** | Share of Section 1 words in verified quotes |
+
+#### Why Legacy `ca-inter` Outperformed Staging `v2_verbatim` on 4-Gram Overlap in 3 of 4 Questions:
+Legacy `ca-inter` scored higher 4-gram overlap on Q1 (100.0% vs 70.83%), Q2 (77.18% vs 67.31%), and Q3 (73.86% vs 0.0%) for two structural reasons:
+1. **Catalog Completeness**:
+   - The production `ca-inter` namespace holds **55+ complete chapters** spanning all CA Intermediate subjects.
+   - The staging `v2_verbatim` namespace holds **only 2 sample chapters** (Law Ch 4 and GST Ch 1) ingested during Sprint 2 testing.
+   - For Q3 (CGST Act Section 7 & Schedule I), the relevant statutory schedule text was present in production `ca-inter` but absent from the 2 chapters ingested into `v2_verbatim`. As designed, `v2_verbatim` correctly disclosed that the specific schedule was not in the uploaded excerpts (scoring 0.0% verbatim overlap), whereas `ca-inter` retrieved from the full catalog.
+2. **Table Density vs Prose Flow**:
+   - In `v2_verbatim`, `pdfplumber` extracts complex tax slabs and conditions as Markdown tables (`| ... | --- | ... |`). When the model writes Section 1 in continuous legal prose, n-gram matching against table markup produces lower phrase overlap scores than matching against plain unstructured text, even though table preservation is academically superior.
+
+---
+
+### C. Mock Format Smoke-Check (`scripts/eval_questions.py`)
+- **Execution Mode**: Mock smoke-check (replaces BOTH LLM generation and Pinecone retrieval with mock data).
+- **Result**: 10 / 10 passed (100.0%) format, LaTeX glitch, and telemetry-leak filters.
+- **Scope Clarification**: This is a format smoke-check validating FastAPI routing and response serialization. It does NOT evaluate live retrieval accuracy or live LLM grounding.
 
 ---
 

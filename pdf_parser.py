@@ -96,8 +96,8 @@ def clean_page_text_pymupdf(
     """
     rect = page.rect
     width, height = rect.width, rect.height
-    header_threshold = 72.0  # Top ~1 inch
-    footer_threshold = height - 48.0  # Bottom ~0.66 inch
+    header_threshold = 82.0  # Top ~1.14 inch
+    footer_threshold = height - 50.0  # Bottom ~0.7 inch
 
     table_bboxes = [t["bbox"] for t in (page_tables or [])]
     inserted_table_mds = set()
@@ -147,10 +147,10 @@ def clean_page_text_pymupdf(
             continue
 
         # 2. Filter running headers (top margin)
-        if by1 <= header_threshold:
+        if by1 <= header_threshold or by0 <= 65.0:
             header_text = "".join(span.get("text", "") for line in block.get("lines", []) for span in line.get("spans", [])).strip()
-            # Running headers typically contain chapter name, subject name, or chapter.page numbers like '4.66'
-            if re.search(r'(PAPER|CHAPTER|\d+\.\d+|CORPORATE|TAXATION|ACCOUNTING|AUDITING|LAW|©\s*ICAI|The Institute of Chartered Accountants)', header_text, re.IGNORECASE):
+            # Running headers typically contain chapter name, subject name, or chapter.page numbers like '4.66' or '2.20'
+            if re.search(r'(PAPER|CHAPTER|\d+\.\d+|STRATEGIC|MANAGEMENT|ENVIRONMENT|ANALYSIS|CORPORATE|TAXATION|ACCOUNTING|AUDITING|LAW|COSTING|FINANCIAL|©\s*ICAI|The Institute of Chartered Accountants)', header_text, re.IGNORECASE):
                 continue
             if re.match(r'^\s*[\d\.\s\-_/]+\s*$', header_text):
                 continue
@@ -159,7 +159,7 @@ def clean_page_text_pymupdf(
         if by0 >= footer_threshold:
             footer_text = "".join(span.get("text", "") for line in block.get("lines", []) for span in line.get("spans", [])).strip()
             # Standalone page number or copyright footer
-            if re.match(r'^\s*(\d+|©|The Institute of Chartered Accountants).*', footer_text, re.IGNORECASE):
+            if re.search(r'(©|The Institute of Chartered Accountants|\b\d+\b)', footer_text, re.IGNORECASE):
                 continue
 
         # 4. Process lines and spans, handling superscript footnote separation
@@ -202,6 +202,16 @@ def clean_page_text_pymupdf(
 
 def extract_section_title(text: str) -> str:
     """Extracts statutory section, rule, or accounting standard identifier from text block."""
+    # Priority 0: Topic question heading e.g. "Why do businesses go global?"
+    m_q = re.search(r'^(?:Why|What|How|When|Where|Who)\s+[^?\n]+\?', text.strip(), re.IGNORECASE)
+    if m_q:
+        return m_q.group(0).strip()
+
+    # Priority 0b: Numbered syllabus heading e.g. "2.3.5 International Environment"
+    m_num_head = re.search(r'^(?:[0-9]+\.[0-9]+(?:\.[0-9]+)*)\s+([^\n]{3,60})', text.strip())
+    if m_num_head:
+        return m_num_head.group(0).strip()
+
     # Priority 1: Sections e.g. "Section 68", "Sec 115BAC", "Section 135(1)"
     m_sec = re.search(r'\b(?:SECTION|Sec\.)\s+([0-9]+[A-Z]*(?:\s*\([0-9a-zA-Z]+\))?)', text, re.IGNORECASE)
     if m_sec:
@@ -288,7 +298,11 @@ def chunk_continuous_document(
         r'(?:^|\n)(?:SA|AS|Ind\s+AS)\s+\d+\b|'
         r'(?:^|\n)Rule\s+\d+\b|'
         r'(?:^|\n)CHAPTER\s+\d+\b|'
-        r'(?:^|\n)UNIT\s+\d+\b'
+        r'(?:^|\n)UNIT\s+\d+\b|'
+        r'(?:^|\n)\d+\.\d+(?:\.\d+)*\s+[A-Za-z]|'
+        r'(?:^|\n)(?:Why|What|How|When|Where|Who)\s+[^?\n]+\?\s*(?:\n|$)|'
+        r'(?:^|\n)Characteristics of a global business\b|'
+        r'(?:^|\n)Developing internationally\b'
         r'))'
     )
 
@@ -329,8 +343,8 @@ def chunk_continuous_document(
         # Extract page markers present in or before this block
         page_markers = [int(p) for p in re.findall(r'<!-- PAGE_MARKER: (\d+) -->', block_text)]
         if page_markers:
-            page_start = page_markers[0]
-            page_end = page_markers[-1]
+            page_start = min(current_page, page_markers[0])
+            page_end = max(current_page, page_markers[-1])
             current_page = page_end
         else:
             page_start = current_page
@@ -366,18 +380,37 @@ def chunk_continuous_document(
 
     return chunks
 
+def is_toc_file(doc_name: str, chapter_name: str = "") -> bool:
+    """Checks if a document or chapter name corresponds to an ICAI TOC / Initial Pages file."""
+    name = (doc_name or "").lower()
+    ch = (chapter_name or "").lower()
+    return (
+        name.endswith("-ip.pdf")
+        or "-ip." in name
+        or "initial pages" in ch
+        or "preface" in name
+        or "preface" in ch
+        or "index" in name
+        or "index" in ch
+    )
+
 def extract_chunks_from_pdf_stream(
     pdf_source: Union[str, bytes, io.BytesIO],
     doc_name: str,
     subject: str = "General",
     course: str = "CA",
-    level: str = "Inter"
+    level: str = "Inter",
+    skip_toc: bool = True
 ) -> Tuple[int, List[Dict[str, Any]], bool]:
     """
     Unified entry point for PDF parsing and chunking.
     Accepts file path, bytes, or BytesIO stream.
+    Skips TOC / Initial Pages files when skip_toc=True.
     Returns (total_pages, chunks, needs_ocr).
     """
+    if skip_toc and is_toc_file(doc_name):
+        return 0, [], False
+
     # 1. Extract tables map via pdfplumber
     tables_map = extract_tables_map(pdf_source)
 

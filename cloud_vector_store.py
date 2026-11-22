@@ -1,7 +1,11 @@
 import os
+import logging
 from typing import List, Dict, Any, Optional
 import httpx
 import asyncio
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 PINECONE_INDEX_HOST = "https://excel-ai-materials-dlalmyk.svc.aped-4627-b74a.pinecone.io"
 
@@ -94,7 +98,7 @@ class CloudVectorStore:
                 "taskType": task_type,
                 "outputDimensionality": 768
             }
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.post(url, json=payload)
                 if resp.status_code == 200:
                     return resp.json()["embedding"]["values"]
@@ -292,7 +296,7 @@ class CloudVectorStore:
         if subject:
             payload["filter"] = {"subject": {"$eq": subject}}
 
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with httpx.AsyncClient(timeout=12.0) as client:
             resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code != 200:
                 raise Exception(f"Pinecone query failed {resp.status_code}: {resp.text}")

@@ -1,5 +1,10 @@
 import os
+import socket
 import logging
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
 import structlog
 import pybreaker
 from tenacity import (
@@ -61,10 +66,13 @@ def is_retryable_llm_error(exc: BaseException) -> bool:
     Do not retry on client errors (like 400 Bad Request unless related to API key configuration),
     only on server errors (5xx), timeouts, network drops, or external API key failures.
     Never retry if circuit breaker is already open.
+    Fail fast on ConnectError and DNS errors.
     """
     if isinstance(exc, pybreaker.CircuitBreakerError):
         return False
-    if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.ConnectError)):
+    if isinstance(exc, (httpx.ConnectError, socket.gaierror)) or "ConnectError" in type(exc).__name__ or "gaierror" in type(exc).__name__:
+        return False
+    if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError)):
         return True
 
     err_str = str(exc).lower()
@@ -229,14 +237,14 @@ class MCQQuestion(BaseModel):
         self.explanation = clean_exam_math(self.explanation)
 
 
-def clean_student_reply(text: str, allow_tips: bool = False) -> str:
+def clean_student_reply(text: str, allow_tips: bool = True) -> str:
     """Cleans mathematical formatting and system leakage while strictly preserving statutory citations, section headers, and study material attributions."""
     if not text:
         return ""
     text = text.replace("NOT_IN_MATERIAL", "").strip()
     text = clean_exam_math(text)
 
-    # Strip unprompted repetitive coach tips block
+    # Strip unprompted repetitive coach tips block only if explicitly requested
     if not allow_tips:
         text = re.sub(r'(?i)\n*(\*{1,2}|_{1,2})?(coach\'?s?\s+(exam\s+)?presentation\s+tip|examiner\'?s?\s+pro-?tip|faculty\s+presentation\s+tip|coach\'?s?\s+tip|exam\s+presentation\s+tip):?(\*{1,2}|_{1,2})?.*$', '', text, flags=re.DOTALL).strip()
 
@@ -402,12 +410,80 @@ def detect_interaction_scenario(
         "study tips", "how to study", "how to prepare", "study strategy", "study plan",
         "thank you", "thanks", "how are you", "who are you"
     ]
-    if any(cp in text for cp in conversational_phrases):
+    statutory_keywords = [
+        "section", "sec.", "act", "rule", "standard", "as ", "ind as", "computation",
+        "penalty", "tax", "gst", "audit", "buy-back", "buy back", "shares", "director",
+        "turnover", "exemption", "deduction", "assessment", "income", "schedule"
+    ]
+    has_statutory = any(sk in text for sk in statutory_keywords)
+    if any(cp in text for cp in conversational_phrases) and not has_statutory:
         return "GENERAL_CONVERSATION"
 
     # 9. Default to Concept / Exam Doubt Resolution
     return "CONCEPT_DOUBT"
 
+
+ABBREVIATIONS = [
+    r'Rs\.', r'Sec\.', r'sec\.', r'u/s\.', r'i\.e\.', r'e\.g\.',
+    r'No\.', r'Ltd\.', r'Pvt\.', r'Co\.', r'w\.e\.f\.', r'Dr\.', r'Cr\.',
+    r'Jan\.', r'Feb\.', r'Mar\.', r'Apr\.', r'Jun\.', r'Jul\.', r'Aug\.', r'Sept?\.', r'Oct\.', r'Nov\.', r'Dec\.'
+]
+
+def split_chunk_into_units(chunk_content: str, chunk_index: int = 1) -> List[Tuple[str, str]]:
+    """
+    Splits chunk content into numbered atomic units [C{chunk_index}.U{unit_index}]:
+    - Preserves intact Markdown tables
+    - Preserves bullet points (♦, •, -, (a), (b), (i), etc.)
+    - Preserves paragraphs/sentences without breaking on legal abbreviations (Rs., Sec., u/s., etc.)
+    """
+    text = (chunk_content or "").strip()
+    prefix_match = re.match(r'^\[[^\]]+\]\s*', text)
+    if prefix_match:
+        text = text[prefix_match.end():].strip()
+
+    units: List[str] = []
+    protected_text = text
+    for abbr in ABBREVIATIONS:
+        pattern = r'\b' + abbr if not abbr.startswith(r'u/') else abbr
+        protected_text = re.sub(pattern, lambda m: m.group(0).replace('.', '@@DOT@@'), protected_text)
+
+    table_pattern = r'(\|[^\n]+\|\n\|[-:\s|]+\|\n(?:\|[^\n]+\|\n*)+)'
+    segments = []
+    last_idx = 0
+    for tm in re.finditer(table_pattern, protected_text):
+        if tm.start() > last_idx:
+            segments.append(("text", protected_text[last_idx:tm.start()]))
+        segments.append(("table", tm.group(0)))
+        last_idx = tm.end()
+    if last_idx < len(protected_text):
+        segments.append(("text", protected_text[last_idx:]))
+
+    bullet_pattern = r'(?m)(?=^\s*(?:[♦•\-\*]|\([a-z0-9]+\)|\d+[\.\)])\s+)'
+
+    for seg_type, seg_content in segments:
+        if seg_type == "table":
+            clean_table = seg_content.replace('@@DOT@@', '.').strip()
+            units.append(clean_table)
+        else:
+            bullet_parts = re.split(bullet_pattern, seg_content)
+            for bp in bullet_parts:
+                bp_clean = bp.strip()
+                if not bp_clean:
+                    continue
+                if re.match(r'^\s*(?:[♦•\-\*]|\([a-z0-9]+\)|\d+[\.\)])\s+', bp_clean):
+                    clean_bp = bp_clean.replace('@@DOT@@', '.')
+                    units.append(clean_bp)
+                else:
+                    paras = [p.strip() for p in bp_clean.split("\n\n") if p.strip()]
+                    for p in paras:
+                        clean_p = p.replace('@@DOT@@', '.')
+                        units.append(clean_p)
+
+    labeled_units: List[Tuple[str, str]] = []
+    for uidx, u in enumerate(units, 1):
+        uid = f"C{chunk_index}.U{uidx}"
+        labeled_units.append((uid, u))
+    return labeled_units
 
 CANDIDATE_MODELS = [
     "gemini-flash-lite-latest",
@@ -420,6 +496,14 @@ class AIService:
 
     def __init__(self, api_key: Optional[str] = None):
         self.api_key = api_key or os.getenv("GEMINI_API_KEY", "")
+        self.api_keys = [
+            k for k in [
+                self.api_key,
+                os.getenv("GEMINI_API_KEY_SECONDARY", ""),
+                os.getenv("GEMINI_API_KEY_TERTIARY", "")
+            ] if k and len(k) > 10
+        ]
+        self.active_key_index = 0
         self.openai_api_key = os.getenv("OPENAI_API_KEY", "")
         self.openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
         self.preferred_llm = os.getenv("PREFERRED_LLM", "gemini").lower()
@@ -427,6 +511,108 @@ class AIService:
         self.models = CANDIDATE_MODELS
         self.last_model_used: str = CANDIDATE_MODELS[0]
         self.circuit_breaker = llm_circuit_breaker
+
+    def prepare_extractive_units(self, context_chunks: List[Dict[str, Any]]) -> Tuple[str, Dict[str, str], Dict[str, Dict[str, Any]]]:
+        """Segments chunks into atomic units with source citations."""
+        unit_map: Dict[str, str] = {}
+        chunk_meta_map: Dict[str, Dict[str, Any]] = {}
+        prompt_sections: List[str] = []
+
+        for c_idx, c in enumerate(context_chunks, start=1):
+            content = c.get("content") or c.get("text") or ""
+            doc_name = c.get("doc_name") or ""
+            section = c.get("section") or c.get("section_or_standard") or ""
+            chunk_units = split_chunk_into_units(content, c_idx)
+            chunk_meta_map[f"C{c_idx}"] = {
+                "doc_name": doc_name,
+                "section": section,
+                "subject": c.get("subject", ""),
+                "page_start": c.get("page_start", ""),
+                "page_end": c.get("page_end", "")
+            }
+
+            c_lines = [f"--- EXCERPT {c_idx} (Source: {doc_name} | {section}) ---"]
+            for uid, utxt in chunk_units:
+                unit_map[uid] = utxt
+                c_lines.append(f"[{uid}]\n{utxt}")
+            prompt_sections.append("\n".join(c_lines))
+
+        return "\n\n".join(prompt_sections), unit_map, chunk_meta_map
+
+    def render_extractive_section_1(
+        self,
+        selected_ids: List[str],
+        unit_map: Dict[str, str],
+        chunk_meta_map: Dict[str, Dict[str, Any]]
+    ) -> str:
+        """
+        Renders Section 1 deterministically straight from selected raw chunk units.
+        Preserves original sentences, words, bullet points (♦, •), and tables verbatim.
+        Renders exact citation footer from selected chunks' actual metadata.
+        """
+        if not selected_ids:
+            return ""
+
+        rendered_units = [unit_map[uid] for uid in selected_ids if uid in unit_map]
+        content_body = "\n\n".join(rendered_units)
+
+        # Build citation footer directly from selected chunks' actual metadata
+        selected_chunk_keys: List[str] = []
+        for uid in selected_ids:
+            ck = uid.split(".")[0]
+            if ck in chunk_meta_map and ck not in selected_chunk_keys:
+                selected_chunk_keys.append(ck)
+
+        if not selected_chunk_keys and chunk_meta_map:
+            selected_chunk_keys = list(chunk_meta_map.keys())[:1]
+
+        citations: List[str] = []
+        for ck in selected_chunk_keys:
+            meta = chunk_meta_map.get(ck, {})
+            doc_name = (meta.get("doc_name") or "").strip()
+            p_start = meta.get("page_start")
+            p_end = meta.get("page_end")
+
+            p_start_str = str(p_start).strip() if p_start not in (None, 0, "0", "") else ""
+            p_end_str = str(p_end).strip() if p_end not in (None, 0, "0", "") else ""
+
+            page_str = ""
+            if p_start_str and p_end_str:
+                if p_start_str == p_end_str:
+                    page_str = f"Page {p_start_str}"
+                else:
+                    page_str = f"Pages {p_start_str}–{p_end_str}"
+            elif p_start_str:
+                page_str = f"Page {p_start_str}"
+            elif p_end_str:
+                page_str = f"Page {p_end_str}"
+
+            if not page_str:
+                section_val = (meta.get("section") or meta.get("section_or_standard") or "").strip()
+                if section_val:
+                    m = re.search(r'Page[s]?\s*([0-9]+)(?:\s*[–\-]\s*([0-9]+))?', section_val, re.I)
+                    if m:
+                        ps = m.group(1)
+                        pe = m.group(2)
+                        if pe and pe != ps:
+                            page_str = f"Pages {ps}–{pe}"
+                        else:
+                            page_str = f"Page {ps}"
+
+            if doc_name and page_str:
+                citations.append(f"{doc_name}, {page_str}")
+            elif doc_name:
+                citations.append(doc_name)
+            elif page_str:
+                citations.append(page_str)
+            else:
+                subj = meta.get("subject") or "ICAI Study Material"
+                citations.append(subj)
+
+        footer = f"*(Source: {'; '.join(citations)})*" if citations else ""
+        if footer:
+            return f"### Section 1 — Exact ICAI Study Material Provision\n\n{content_body}\n\n{footer}"
+        return f"### Section 1 — Exact ICAI Study Material Provision\n\n{content_body}"
 
     def set_api_key(self, key: str):
         self.api_key = key.strip()
@@ -447,7 +633,7 @@ class AIService:
             logger.error("Image text extraction error", error=str(e))
             return ""
 
-    def _get_scenario_instructions(self, scenario: str, course: str, level: str, level_prefix: str) -> str:
+    def _get_scenario_instructions(self, scenario: str, course: str, level: str, level_prefix: str, is_fallback: bool = False) -> str:
         """Returns pedagogically tuned scenario instructions for the coaching persona."""
         if scenario == "ANSWER_WRITING":
             return f"""{level_prefix}
@@ -483,6 +669,14 @@ CURRENT SCENARIO: HINT REQUEST
 4. Conclude warmly: "Give that a thought and try taking the next step! What do you get?"
 """
         elif scenario == "SOLUTION_REQUEST":
+            if is_fallback:
+                return f"""{level_prefix}
+CURRENT SCENARIO: STUDENT ASKS FOR THE ANSWER / SOLUTION (GENERAL KNOWLEDGE)
+1. The student is specifically asking for the solution, model answer, or working notes for the question discussed.
+2. Provide the complete, comprehensive, and definitive model solution in ONE response.
+3. Omit '### Section 1' and '### Section 2' headers. Provide an authoritative, unified model answer.
+4. Use clean business math notation (no raw LaTeX: use ×, ÷, ₹, +, -).
+"""
             return f"""{level_prefix}
 CURRENT SCENARIO: STUDENT ASKS FOR THE ANSWER / SOLUTION
 1. The student is specifically asking for the solution, model answer, or working notes for the question discussed.
@@ -517,6 +711,15 @@ Talk naturally, warmly, and empathetically like a trusted friend and senior ment
 Never sound like a stiff robot or use canned corporate templates. Be encouraging and provide practical, actionable study guidance.
 """
         else: # CONCEPT_DOUBT
+            if is_fallback:
+                return f"""{level_prefix}
+COMPLETENESS (STRICT): Give the complete answer in ONE response. Never ask a clarifying question and never end with an offer to continue. If the question is ambiguous, state one assumption in a line and answer fully.
+CURRENT SCENARIO: CONCEPT / EXAM DOUBT RESOLUTION (GENERAL KNOWLEDGE FALLBACK)
+- Provide a direct, authoritative, and comprehensive faculty explanation.
+- STRICTLY DO NOT OUTPUT '### Section 1' or '### Section 2' headers (omit all Section headers entirely).
+- Use clear paragraphs and bullet points for statutory provisions, legal rules, and case laws.
+- Highlight key exam pitfall traps, common student mistakes, or examiner tips where applicable.
+"""
             return f"""{level_prefix}
 COMPLETENESS (STRICT): Give the complete answer in ONE response. Never ask a clarifying question and never end with an offer to continue. If the question is ambiguous, state one assumption in a line and answer fully.
 CURRENT SCENARIO: CONCEPT / EXAM DOUBT RESOLUTION
@@ -654,60 +857,118 @@ GROUNDED RULES (PRACTICE / QUESTION GENERATION):
 - Never mention files, excerpts, retrieval, or sources in your response. Speak naturally as a friend and mentor.
 """
             else:
-                grounded_system = f"""{SYSTEM_PROMPT}
+                try:
+                    # Extractive Verbatim Rendering: 100% exact ICAI sentences and bullets
+                    units_prompt_text, unit_map, chunk_meta_map = self.prepare_extractive_units(context_chunks)
+                    available_ids = list(unit_map.keys())
 
-{scenario_instructions}
-
-GROUNDED RULES & PARTIAL COVERAGE DIRECTIVE:
-1. Grounding Priority: Ground your response strictly in the provided study material excerpts.
-2. Section 1 Verbatim Quote:
-   - In '### Section 1 — Exact ICAI Study Material Provision', quote exact sentences, legal provisions, statutory sections, sub-sections, provisos, time periods, and monetary limits directly from the excerpts.
-   - Strictly PROHIBIT casual paraphrasing in Section 1. Retain the authoritative legal and accounting formulation.
-3. Partial Coverage Handling:
-   - If the excerpts cover only part of the student's question, DO NOT output NOT_IN_MATERIAL and DO NOT discard the excerpts!
-   - Quote the covered statutory provisions verbatim in Section 1.
-   - In Section 2 ('### Section 2 — Simple Explanation & Exam Guidance'), provide the explanation for the covered parts, and add a clear sub-heading:
-     **Coverage Note**: Explicitly specify which aspect was quoted from the uploaded study material and provide standard ICAI syllabus guidance for any missing peripheral aspect.
-4. Binary Fallback (Strict Restriction):
-   - ONLY output exactly 'NOT_IN_MATERIAL' if the excerpts have ZERO relevance or contain completely unrelated material (e.g., student asked about GST input tax credit but excerpts are about Companies Act board meetings).
-5. Complete answers in ONE response: the student must never need to say 'continue' or re-ask.
-6. Never cite raw chunk IDs or backend metadata like 'Excerpt 1' or 'pinecone vector'. Quote the statutory section, Act, or Standard name naturally.
+                    selection_system = """You are an extractive unit selector for the ICAI CA AI Coach.
+Given the numbered units from the official study material excerpts and a student question, select the EXACT unit IDs that answer the question or provide statutory provisions.
+Output strictly valid JSON with this schema:
+{
+  "selected_units": ["C1.U1", "C1.U2", ...],
+  "missing_aspects": ""
+}
+CRITICAL RULES:
+1. Select all units needed to provide a complete, authoritative exam answer (include introductory rationale, all relevant bullet points, definitions, conditions, or table rows).
+2. Do NOT summarize, rewrite, or paraphrase. Only output the exact unit IDs from the provided text.
+3. If the excerpts do not contain any relevant information to answer the question, return {"selected_units": [], "missing_aspects": "NOT_IN_MATERIAL"}.
 """
-
-            grounded_prompt = f"""{history_text}[Uploaded Institute Study Material Excerpts]:
-{excerpts_text}
+                    selection_prompt = f"""{history_text}[Numbered Study Material Excerpts]:
+{units_prompt_text}
 
 Student Query:
 {user_query}
 """
-            try:
-                raw_reply = await self._call_llm(
-                    grounded_prompt,
-                    images=images,
-                    system_instruction=grounded_system,
-                    max_tokens=8192
-                )
-                clean_reply = raw_reply.strip()
-                # Check if model output NOT_IN_MATERIAL
-                if clean_reply.startswith("NOT_IN_MATERIAL") or clean_reply == "NOT_IN_MATERIAL":
-                    logger.info("Excerpts do not cover query, falling back to general knowledge")
-                else:
-                    reply_lower = clean_reply.lower()
-                    retrieval_mode = "partial" if ("coverage note" in reply_lower or "not covered in the uploaded" in reply_lower or "partially covered" in reply_lower) else "material"
+                    raw_json = await self._call_llm(
+                        prompt=selection_prompt,
+                        images=images,
+                        system_instruction=selection_system,
+                        max_tokens=2048,
+                        json_mode=True
+                    )
+                    clean_json_str = raw_json.strip()
+                    if clean_json_str.startswith("```json"):
+                        clean_json_str = clean_json_str[7:]
+                    elif clean_json_str.startswith("```"):
+                        clean_json_str = clean_json_str[3:]
+                    if clean_json_str.endswith("```"):
+                        clean_json_str = clean_json_str[:-3]
+
+                    data = json.loads(clean_json_str.strip())
+                    selected_ids = [uid for uid in data.get("selected_units", []) if uid in unit_map]
+                    missing_aspects = data.get("missing_aspects", "").strip()
+
+                    if not selected_ids:
+                        if missing_aspects == "NOT_IN_MATERIAL":
+                            logger.info("Call 1 flagged NOT_IN_MATERIAL, falling back to general knowledge")
+                            raise Exception("NOT_IN_MATERIAL")
+                        selected_ids = [uid for uid in available_ids if uid.startswith("C1.")]
+
+                    # Deterministic Section 1 straight from raw chunk units
+                    section_1_text = self.render_extractive_section_1(
+                        selected_ids=selected_ids,
+                        unit_map=unit_map,
+                        chunk_meta_map=chunk_meta_map
+                    )
+                    section_1_text = clean_student_reply(section_1_text)
+
+                    # Call 2: Short Exam Tip / Simple Explanation strictly based on Section 1
+                    call2_system = f"""{SYSTEM_PROMPT}
+
+{scenario_instructions}
+
+SECTION 2 GENERATION DIRECTIVES:
+1. You are strictly generating Section 2 (Simple Explanation & Exam Guidance).
+2. Start IMMEDIATELY with the header:
+   ### Section 2 — Simple Explanation & Exam Guidance
+3. STRICTLY DO NOT output '### Section 1' or repeat Section 1. Section 1 has already been provided.
+4. Deliver a student-friendly explanation strictly derived from and consistent with Section 1.
+5. For descriptive / theory questions: Provide practical memory tips, keyword highlights, or mnemonics to help the student score full marks in the exam.
+6. For practical / numerical questions: Show step-by-step working notes using clean commerce notation (×, ÷, ₹, +, -).
+7. If missing aspects were noted ('{missing_aspects}'), add a clear:
+   **Coverage Note**: [Explain any peripheral aspect].
+8. NEVER repeat or re-quote Section 1 verbatim in Section 2.
+"""
+                    call2_prompt = f"""[Exact ICAI Study Material Provision Selected]:
+{section_1_text}
+
+Student Query:
+{user_query}
+"""
+                    raw_sec2 = await self._call_llm(
+                        prompt=call2_prompt,
+                        system_instruction=call2_system,
+                        max_tokens=4096
+                    )
+                    clean_sec2 = raw_sec2.strip()
+                    if "### Section 2" in clean_sec2:
+                        clean_sec2 = clean_sec2[clean_sec2.index("### Section 2"):].strip()
+                    elif not clean_sec2.startswith("### Section 2"):
+                        clean_sec2 = f"### Section 2 — Simple Explanation & Exam Guidance\n\n{clean_sec2}"
+
+                    full_reply = f"{section_1_text}\n\n{clean_sec2}"
+                    retrieval_mode = "partial" if (missing_aspects and missing_aspects != "NOT_IN_MATERIAL") else "material"
+
                     return {
-                        "reply": clean_student_reply(clean_reply),
+                        "reply": clean_student_reply(full_reply),
                         "source": retrieval_mode,
                         "top_score": float(top_score),
-                        "model_used": self.last_model_used
+                        "model_used": self.last_model_used,
+                        "selected_units": selected_ids
                     }
-            except Exception as e:
-                logger.info("Grounded call notice, proceeding to general knowledge fallback", error=str(e))
+                except Exception as e:
+                    if str(e) == "NOT_IN_MATERIAL":
+                        logger.info("Excerpts do not cover query, falling back to general knowledge")
+                    else:
+                        logger.warning("Extractive verbatim pipeline notice, falling back to general knowledge", error=str(e))
 
         # STEP 2: General Knowledge Fallback
+        fallback_scenario_instructions = self._get_scenario_instructions(scenario, course, level, level_prefix, is_fallback=True)
         if scenario in ["ANSWER_WRITING", "PRACTICE"]:
             general_system = f"""{SYSTEM_PROMPT}
 
-{scenario_instructions}
+{fallback_scenario_instructions}
 
 GENERAL KNOWLEDGE RULES (PRACTICE / QUESTION GENERATION):
 - Formulate authentic, exam-standard questions for {course} {level} based on standard syllabus requirements.
@@ -719,12 +980,13 @@ GENERAL KNOWLEDGE RULES (PRACTICE / QUESTION GENERATION):
         else:
             general_system = f"""{SYSTEM_PROMPT}
 
-{scenario_instructions}
+{fallback_scenario_instructions}
 
 GENERAL KNOWLEDGE RULES:
+- NO SECTION HEADERS (STRICT): When answering under GENERAL KNOWLEDGE RULES (fallback mode), do NOT output '### Section 1' or '### Section 2' headers. Provide a unified, direct, coherent faculty explanation.
 - Answer the student's doubt thoroughly, authoritatively, and completely in ONE response using standard {course} {level} statutory provisions and exam concepts.
 - Complete answers in ONE response: the student must never need to say 'continue' or re-ask.
-- Do NOT print any disclaimer or source text in the student-facing answer (never say 'Based on general knowledge' or 'From the study material').
+- Do NOT print any disclaimer or source text in the student-facing answer (the official fallback notice banner is injected by the system).
 - Never mention files, excerpts, retrieval, or sources in your response. Answer as an authoritative coach.
 """
 
@@ -803,37 +1065,159 @@ GENERAL KNOWLEDGE RULES:
 
         # Grounded study material or general knowledge
         if context_chunks and len(context_chunks) > 0:
-            excerpts_text = "\n\n".join([
-                f"--- Excerpt {idx+1} ({c.get('section', '')}) ---\n{c.get('content', '')}"
-                for idx, c in enumerate(context_chunks)
-            ])
-            system_instruction = f"""{SYSTEM_PROMPT}
+            if scenario in ["ANSWER_WRITING", "PRACTICE"]:
+                excerpts_text = "\n\n".join([
+                    f"--- Excerpt {idx+1} ({c.get('section', '')}) ---\n{c.get('content', '')}"
+                    for idx, c in enumerate(context_chunks)
+                ])
+                system_instruction = f"""{SYSTEM_PROMPT}
 
 {scenario_instructions}
 
-GROUNDED COACHING RULES & VERBATIM DIRECTIVE:
-1. Answer authoritatively using the study material excerpts provided below.
-2. Structure your answer strictly in two sections:
-   ### Section 1 — Exact ICAI Study Material Provision
-   - Quote exact statutory sections, provisions, rules, monetary limits, and time periods verbatim from the excerpts.
-   - Strictly avoid paraphrasing in Section 1. Retain the exact statutory text.
-   ### Section 2 — Simple Explanation & Exam Guidance
-   - Explain clearly in student-friendly language, showing step-by-step working notes in clean business math notation.
-3. If only partially covered, quote the covered parts in Section 1 and add a **Coverage Note** in Section 2.
-4. Give the complete answer in ONE response without mentioning backend excerpts or chunk numbers.
+GROUNDED RULES (PRACTICE / QUESTION GENERATION):
+- Use the excerpts provided below to formulate authentic exam questions based on the uploaded institute material.
+- If the excerpts do not contain relevant topic content to formulate questions, output exactly NOT_IN_MATERIAL.
+- STRICTLY DO NOT REVEAL THE ANSWERS, SOLUTIONS, OR WORKING NOTES IN THIS INITIAL TURN.
+- Follow up warmly and naturally like a friend, asking if the student wants to attempt it or wants hints/model answers.
+- Never mention files, excerpts, retrieval, or sources in your response. Speak naturally as a friend and mentor.
 """
-            prompt = f"""{history_text}[Uploaded Institute Study Material Excerpts]:
+                prompt = f"""{history_text}[Uploaded Institute Study Material Excerpts]:
 {excerpts_text}
 
 Student Query:
 {user_query}
 """
-        else:
-            system_instruction = f"""{SYSTEM_PROMPT}
+                async for token in self._stream_llm(
+                    prompt,
+                    images=images,
+                    system_instruction=system_instruction,
+                    max_tokens=8192
+                ):
+                    yield token
+                return
+
+            # Extractive Verbatim Pipeline for streaming on SSE
+            try:
+                units_prompt_text, unit_map, chunk_meta_map = self.prepare_extractive_units(context_chunks)
+                available_ids = list(unit_map.keys())
+
+                selection_system = """You are an extractive unit selector for the ICAI CA AI Coach.
+Given the numbered units from the official study material excerpts and a student question, select the EXACT unit IDs that answer the question or provide statutory provisions.
+Output strictly valid JSON with this schema:
+{
+  "selected_units": ["C1.U1", "C1.U2", ...],
+  "missing_aspects": ""
+}
+CRITICAL RULES:
+1. Select all units needed to provide a complete, authoritative exam answer (include introductory rationale, all relevant bullet points, definitions, conditions, or table rows).
+2. Do NOT summarize, rewrite, or paraphrase. Only output the exact unit IDs from the provided text.
+3. If the excerpts do not contain any relevant information to answer the question, return {"selected_units": [], "missing_aspects": "NOT_IN_MATERIAL"}.
+"""
+                selection_prompt = f"""{history_text}[Numbered Study Material Excerpts]:
+{units_prompt_text}
+
+Student Query:
+{user_query}
+"""
+                raw_json = await self._call_llm(
+                    prompt=selection_prompt,
+                    images=images,
+                    system_instruction=selection_system,
+                    max_tokens=2048,
+                    json_mode=True
+                )
+                clean_json_str = raw_json.strip()
+                if clean_json_str.startswith("```json"):
+                    clean_json_str = clean_json_str[7:]
+                elif clean_json_str.startswith("```"):
+                    clean_json_str = clean_json_str[3:]
+                if clean_json_str.endswith("```"):
+                    clean_json_str = clean_json_str[:-3]
+
+                data = json.loads(clean_json_str.strip())
+                selected_ids = [uid for uid in data.get("selected_units", []) if uid in unit_map]
+                missing_aspects = data.get("missing_aspects", "").strip()
+
+                if not selected_ids:
+                    if missing_aspects == "NOT_IN_MATERIAL":
+                        raise Exception("NOT_IN_MATERIAL")
+                    selected_ids = [uid for uid in available_ids if uid.startswith("C1.")]
+
+                # 1. Deterministic Section 1
+                section_1_text = self.render_extractive_section_1(
+                    selected_ids=selected_ids,
+                    unit_map=unit_map,
+                    chunk_meta_map=chunk_meta_map
+                )
+                section_1_text = clean_student_reply(section_1_text)
+
+                # Emit Section 1 deterministically to stream
+                yield section_1_text + "\n\n"
+
+                # 2. Stream Call 2: Short Exam Tip / Simple Explanation
+                call2_system = f"""{SYSTEM_PROMPT}
 
 {scenario_instructions}
 
+SECTION 2 GENERATION DIRECTIVES:
+1. You are strictly generating Section 2 (Simple Explanation & Exam Guidance).
+2. Start IMMEDIATELY with the header:
+   ### Section 2 — Simple Explanation & Exam Guidance
+3. STRICTLY DO NOT output '### Section 1' or repeat Section 1. Section 1 has already been provided.
+4. Deliver a student-friendly explanation strictly derived from and consistent with Section 1.
+5. For descriptive / theory questions: Provide practical memory tips, keyword highlights, or mnemonics to help the student score full marks in the exam.
+6. For practical / numerical questions: Show step-by-step working notes using clean commerce notation (×, ÷, ₹, +, -).
+7. If missing aspects were noted ('{missing_aspects}'), add a clear:
+   **Coverage Note**: [Explain any peripheral aspect].
+8. NEVER repeat or re-quote Section 1 verbatim in Section 2.
+"""
+                call2_prompt = f"""[Exact ICAI Study Material Provision Selected]:
+{section_1_text}
+
+Student Query:
+{user_query}
+"""
+                sec2_started = False
+                sec2_buffer = ""
+                async for token in self._stream_llm(
+                    call2_prompt,
+                    images=images,
+                    system_instruction=call2_system,
+                    max_tokens=4096
+                ):
+                    if sec2_started:
+                        yield token
+                        continue
+
+                    sec2_buffer += token
+                    if "### Section 2" in sec2_buffer:
+                        sec2_started = True
+                        sec2_part = sec2_buffer[sec2_buffer.index("### Section 2"):]
+                        yield sec2_part
+                        sec2_buffer = ""
+                    elif len(sec2_buffer) > 200 and "Section 1" not in sec2_buffer:
+                        sec2_started = True
+                        if not sec2_buffer.strip().startswith("### Section 2"):
+                            yield "### Section 2 — Simple Explanation & Exam Guidance\n\n"
+                        yield sec2_buffer
+                        sec2_buffer = ""
+
+                if not sec2_started and sec2_buffer:
+                    if "### Section 2" in sec2_buffer:
+                        yield sec2_buffer[sec2_buffer.index("### Section 2"):]
+                    else:
+                        yield "### Section 2 — Simple Explanation & Exam Guidance\n\n" + sec2_buffer
+                return
+            except Exception as stream_err:
+                logger.warning("Extractive stream notice, falling back to standard stream", error=str(stream_err))
+        else:
+            fallback_scenario_instructions = self._get_scenario_instructions(scenario, course, level, level_prefix, is_fallback=True)
+            system_instruction = f"""{SYSTEM_PROMPT}
+
+{fallback_scenario_instructions}
+
 GENERAL KNOWLEDGE RULES:
+- NO SECTION HEADERS (STRICT): When answering under GENERAL KNOWLEDGE RULES (fallback mode), do NOT output '### Section 1' or '### Section 2' headers. Provide a unified, direct, coherent faculty explanation.
 - Answer the student's question thoroughly and completely in ONE response using standard {course} {level} syllabus knowledge.
 - Never mention files, retrieval, or sources. Speak naturally as an expert faculty mentor.
 """
@@ -1303,41 +1687,67 @@ Return STRICT JSON ONLY matching this exact schema:
             }
 
         last_error = None
-        models_to_try = list(self.models)
-        for extra in ["gemini-3-flash-preview", "gemini-3.1-flash-lite-preview", "gemini-1.5-flash"]:
-            if extra not in models_to_try:
-                models_to_try.append(extra)
+        disable_failover = os.getenv("DISABLE_MODEL_FAILOVER", "false").lower() in ("true", "1", "yes")
+        pinned_model = os.getenv("PINNED_GEMINI_MODEL") or (self.models[0] if self.models else "gemini-flash-lite-latest")
+
+        if disable_failover:
+            models_to_try = [pinned_model]
+            max_attempts = 3
+        else:
+            models_to_try = list(self.models)
+            for extra in ["gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"]:
+                if extra not in models_to_try:
+                    models_to_try.append(extra)
+            max_attempts = 1
+
         for model in models_to_try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.api_key}"
-            try:
-                async with httpx.AsyncClient(timeout=45.0) as client:
-                    resp = await client.post(url, json=payload)
-                    if resp.status_code == 200:
-                        result = resp.json()
-                        candidates = result.get("candidates", [])
-                        if not candidates:
-                            last_error = f"Model {model} returned no candidates"
-                            logger.warning("Gemini model unavailable", model=model, error=last_error)
-                            continue
+            for attempt in range(max_attempts):
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.api_key}"
+                try:
+                    async with httpx.AsyncClient(timeout=45.0) as client:
+                        resp = await client.post(url, json=payload)
+                        if resp.status_code == 200:
+                            result = resp.json()
+                            candidates = result.get("candidates", [])
+                            if not candidates:
+                                last_error = f"Model {model} returned no candidates"
+                                logger.warning("Gemini model unavailable", model=model, error=last_error)
+                                if attempt < max_attempts - 1:
+                                    await asyncio.sleep(1.5 * (attempt + 1))
+                                continue
 
-                        cand = candidates[0]
-                        cand_parts = cand.get("content", {}).get("parts", [])
-                        full_text = "".join(p.get("text", "") for p in cand_parts)
-                        finish_reason = cand.get("finishReason", "UNKNOWN")
+                            cand = candidates[0]
+                            cand_parts = cand.get("content", {}).get("parts", [])
+                            full_text = "".join(p.get("text", "") for p in cand_parts)
+                            finish_reason = cand.get("finishReason", "UNKNOWN")
 
-                        if not full_text.strip():
-                            logger.warning("Gemini model returned empty text, trying next model", model=model, finish_reason=finish_reason)
-                            last_error = f"Model {model} returned empty text (finishReason={finish_reason})"
-                            continue
+                            if not full_text.strip():
+                                logger.warning("Gemini model returned empty text", model=model, finish_reason=finish_reason)
+                                last_error = f"Model {model} returned empty text (finishReason={finish_reason})"
+                                if attempt < max_attempts - 1:
+                                    await asyncio.sleep(1.5 * (attempt + 1))
+                                continue
 
-                        self.last_model_used = model
-                        return full_text
-                    else:
-                        last_error = f"Model {model} returned HTTP {resp.status_code}: {resp.text[:100]}"
-                        logger.warning("Gemini model unavailable", model=model, error=last_error)
-            except Exception as err:
-                last_error = f"Model {model} error: {err}"
-                logger.error("Gemini model call failed", model=model, error=str(err))
+                            self.last_model_used = model
+                            logger.info("Gemini model generated response", model=model, attempt=attempt+1)
+                            return full_text
+                        else:
+                            last_error = f"Model {model} returned HTTP {resp.status_code}: {resp.text[:100]}"
+                            logger.warning("Gemini model unavailable", model=model, error=last_error, attempt=attempt+1)
+                            if resp.status_code == 429 and len(self.api_keys) > 1:
+                                self.active_key_index = (self.active_key_index + 1) % len(self.api_keys)
+                                self.api_key = self.api_keys[self.active_key_index]
+                                logger.info("Switched to next Gemini API key on 429", key_index=self.active_key_index)
+                            if resp.status_code in (429, 503) and attempt < max_attempts - 1:
+                                await asyncio.sleep(1.5 * (attempt + 1))
+                except Exception as err:
+                    if isinstance(err, (httpx.ConnectError, socket.gaierror)) or "ConnectError" in type(err).__name__ or "gaierror" in type(err).__name__:
+                        logger.error("Gemini model call connection/DNS failure - failing fast", model=model, error=str(err))
+                        raise err
+                    last_error = f"Model {model} error: {err}"
+                    logger.error("Gemini model call failed", model=model, error=str(err), attempt=attempt+1)
+                    if attempt < max_attempts - 1:
+                        await asyncio.sleep(1.5 * (attempt + 1))
 
         raise Exception(f"All Gemini models exhausted. Last error: {last_error}")
 
@@ -1376,49 +1786,69 @@ Return STRICT JSON ONLY matching this exact schema:
             }
 
         last_error = None
-        models_to_try = list(self.models)
-        for extra in ["gemini-3-flash-preview", "gemini-3.1-flash-lite-preview", "gemini-1.5-flash"]:
-            if extra not in models_to_try:
-                models_to_try.append(extra)
+        disable_failover = os.getenv("DISABLE_MODEL_FAILOVER", "false").lower() in ("true", "1", "yes")
+        pinned_model = os.getenv("PINNED_GEMINI_MODEL") or (self.models[0] if self.models else "gemini-flash-lite-latest")
+
+        if disable_failover:
+            models_to_try = [pinned_model]
+            max_attempts = 3
+        else:
+            models_to_try = list(self.models)
+            for extra in ["gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"]:
+                if extra not in models_to_try:
+                    models_to_try.append(extra)
+            max_attempts = 1
 
         for model in models_to_try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse&key={self.api_key}"
-            try:
-                async with httpx.AsyncClient(timeout=60.0) as client:
-                    async with client.stream("POST", url, json=payload) as resp:
-                        if resp.status_code == 200:
-                            yielded_any = False
-                            async for line in resp.aiter_lines():
-                                line = line.strip()
-                                if not line or not line.startswith("data:"):
-                                    continue
-                                json_str = line[5:].strip()
-                                if not json_str:
-                                    continue
-                                try:
-                                    chunk = json.loads(json_str)
-                                    candidates = chunk.get("candidates", [])
-                                    if candidates:
-                                        cand_parts = candidates[0].get("content", {}).get("parts", [])
-                                        for p in cand_parts:
-                                            text_chunk = p.get("text", "")
-                                            if text_chunk:
-                                                yielded_any = True
-                                                yield text_chunk
-                                except Exception:
-                                    continue
-                            if yielded_any:
-                                self.last_model_used = model
-                                return
+            for attempt in range(max_attempts):
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse&key={self.api_key}"
+                try:
+                    async with httpx.AsyncClient(timeout=60.0) as client:
+                        async with client.stream("POST", url, json=payload) as resp:
+                            if resp.status_code == 200:
+                                yielded_any = False
+                                async for line in resp.aiter_lines():
+                                    line = line.strip()
+                                    if not line or not line.startswith("data:"):
+                                        continue
+                                    json_str = line[5:].strip()
+                                    if not json_str:
+                                        continue
+                                    try:
+                                        chunk = json.loads(json_str)
+                                        candidates = chunk.get("candidates", [])
+                                        if candidates:
+                                            cand_parts = candidates[0].get("content", {}).get("parts", [])
+                                            for p in cand_parts:
+                                                text_chunk = p.get("text", "")
+                                                if text_chunk:
+                                                    yielded_any = True
+                                                    yield text_chunk
+                                    except Exception:
+                                        continue
+                                if yielded_any:
+                                    self.last_model_used = model
+                                    return
+                                else:
+                                    last_error = f"Model {model} returned empty stream"
                             else:
-                                last_error = f"Model {model} returned empty stream"
-                        else:
-                            error_body = await resp.aread()
-                            last_error = f"Model {model} returned HTTP {resp.status_code}: {error_body[:100]}"
-                            logger.warning("Gemini stream notice", model=model, error=last_error)
-            except Exception as err:
-                last_error = f"Model {model} stream error: {err}"
-                logger.error("Gemini stream failed", model=model, error=str(err))
+                                error_body = await resp.aread()
+                                last_error = f"Model {model} returned HTTP {resp.status_code}: {error_body[:100]}"
+                                logger.warning("Gemini stream notice", model=model, error=last_error, attempt=attempt+1)
+                                if resp.status_code == 429 and len(self.api_keys) > 1:
+                                    self.active_key_index = (self.active_key_index + 1) % len(self.api_keys)
+                                    self.api_key = self.api_keys[self.active_key_index]
+                                    logger.info("Switched to next Gemini API key on streaming 429", key_index=self.active_key_index)
+                                if resp.status_code in (429, 503) and attempt < max_attempts - 1:
+                                    await asyncio.sleep(1.5 * (attempt + 1))
+                except Exception as err:
+                    if isinstance(err, (httpx.ConnectError, socket.gaierror)) or "ConnectError" in type(err).__name__ or "gaierror" in type(err).__name__:
+                        logger.error("Gemini stream connection/DNS failure - failing fast", model=model, error=str(err))
+                        raise err
+                    last_error = f"Model {model} stream error: {err}"
+                    logger.error("Gemini stream failed", model=model, error=str(err), attempt=attempt+1)
+                    if attempt < max_attempts - 1:
+                        await asyncio.sleep(1.5 * (attempt + 1))
 
         raise Exception(f"All Gemini models exhausted during streaming. Last error: {last_error}")
 

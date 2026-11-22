@@ -2,6 +2,19 @@ import os
 import sqlite3
 from typing import List, Dict, Any, Optional
 
+env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+if os.path.exists(env_path):
+    try:
+        with open(env_path, "r", encoding="utf-8") as _f:
+            for _line in _f:
+                _line = _line.strip()
+                if _line.startswith("DB_PATH=") and "DB_PATH" not in os.environ:
+                    os.environ["DB_PATH"] = _line.split("=", 1)[1].strip().strip('"').strip("'")
+                elif _line.startswith("DATABASE_URL=") and "DATABASE_URL" not in os.environ:
+                    os.environ["DATABASE_URL"] = _line.split("=", 1)[1].strip().strip('"').strip("'")
+    except Exception:
+        pass
+
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///data/app.db")
 
 def get_db_path() -> str:

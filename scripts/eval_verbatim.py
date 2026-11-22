@@ -24,11 +24,26 @@ if ROOT_DIR not in sys.path:
 
 # Force staging database for isolation
 STAGING_DB = os.path.join(ROOT_DIR, "data", "app_staging.db")
-os.environ["DB_PATH"] = STAGING_DB
+if not os.environ.get("DB_PATH"):
+    os.environ["DB_PATH"] = STAGING_DB
+
+if not os.environ.get("DISABLE_MODEL_FAILOVER"):
+    os.environ["DISABLE_MODEL_FAILOVER"] = "true"
+
+# Abort safety guard: never run against production data/app.db unless ALLOW_PROD_DB=1
+resolved_db = os.path.abspath(os.environ.get("DB_PATH", STAGING_DB))
+prod_db = os.path.abspath(os.path.join(ROOT_DIR, "data", "app.db"))
+if resolved_db == prod_db and os.environ.get("ALLOW_PROD_DB") != "1":
+    sys.exit(f"CRITICAL SAFETY ABORT: Script attempted to run against production database ({resolved_db}). Set ALLOW_PROD_DB=1 to override.")
+
+import logging
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 from fastapi.testclient import TestClient
 from app import app as fastapi_app
 from scripts.eval_questions import BENCHMARK_QUESTIONS
+from scripts.metrics import extract_section1, quote_verbatim_rate, quoted_word_share, compute_all_metrics
 
 # Add 2 more high-yield statutory questions for a total of 12 questions
 ADDITIONAL_QUESTIONS = [
@@ -117,39 +132,58 @@ def run_evaluation():
             data = resp.json()
             reply = data.get("reply", "")
             debug_info = data.get("debug", {})
-            retrieval_mode = debug_info.get("retrieval_mode", "unknown")
-            top_score = debug_info.get("top_score", 0.0)
-            reranked = debug_info.get("reranked", False)
+            retrieval_mode = debug_info.get("source_mode") or debug_info.get("retrieval_mode", "unknown")
+            top_score = debug_info.get("top_rerank_score", debug_info.get("top_score", 0.0))
+            candidate_count = debug_info.get("candidate_count", 0)
+            model_used = debug_info.get("model_used") or "unknown"
             chunks = debug_info.get("chunks", [])
 
-            # Format check
+            # Format check: non-fallback MUST have 2 sections; fallback MUST NOT have section headers
+            is_fallback = (retrieval_mode == "fallback")
             has_section1 = bool(re.search(r'Section 1\s*[—\-:]\s*Exact ICAI', reply, re.IGNORECASE))
             has_section2 = bool(re.search(r'Section 2\s*[—\-:]', reply, re.IGNORECASE))
-            two_section_valid = has_section1 and has_section2
+            if is_fallback:
+                two_section_valid = (not has_section1 and not has_section2)
+            else:
+                two_section_valid = (has_section1 and has_section2)
 
-            # Verbatim overlap calculation
-            section1_content = extract_section1(reply)
-            all_chunks_text = "\n".join([c.get("snippet", "") for c in chunks])
-            overlap_pct = compute_verbatim_overlap(section1_content, all_chunks_text, n=4) if chunks else 0.0
+            # Verbatim overlap and shared metrics calculation
+            section1_content = extract_section1(reply) if not is_fallback else ""
+            all_chunks_text = "\n".join([(c.get("content") or c.get("snippet", "")) for c in chunks])
+            metrics = compute_all_metrics(section1_content, all_chunks_text) if (chunks and not is_fallback) else {
+                "quote_verbatim_rate": None,
+                "quoted_word_share": 0.0,
+                "total_quotes": 0
+            }
+            overlap_pct = compute_verbatim_overlap(section1_content, all_chunks_text, n=4) if (chunks and not is_fallback) else 0.0
+
+            q_rate_str = f"{metrics['quote_verbatim_rate']:.1f}%" if metrics["quote_verbatim_rate"] is not None else "n/a"
 
             res_entry = {
                 "id": qid,
                 "course": course,
                 "level": level,
                 "subject": subject,
-                "elapsed_sec": elapsed,
+                "elapsed_ms": int(elapsed * 1000),
                 "retrieval_mode": retrieval_mode,
                 "top_score": round(top_score, 4),
+                "candidate_count": candidate_count,
                 "chunks_count": len(chunks),
-                "reranked": reranked,
+                "model_used": model_used,
                 "has_section1": has_section1,
                 "has_section2": has_section2,
                 "two_section_valid": two_section_valid,
                 "section1_overlap_pct": overlap_pct,
+                "quote_verbatim_rate": metrics["quote_verbatim_rate"],
+                "quoted_word_share": metrics["quoted_word_share"],
+                "total_quotes": metrics["total_quotes"],
                 "reply_length": len(reply)
             }
             results.append(res_entry)
-            print(f"   Mode: {retrieval_mode} | Chunks: {len(chunks)} | TopScore: {top_score:.3f} | Overlap: {overlap_pct}% | 2-Sec: {two_section_valid}")
+
+            flag = " [!] FEWER THAN 3 CHUNKS" if (retrieval_mode != "fallback" and len(chunks) < 3) else ""
+            two_sec_disp = "True" if (not is_fallback and two_section_valid) else ("False (Fallback Expected)" if is_fallback else "False")
+            print(f"   Pre: {candidate_count} | Post: {len(chunks)} | TopScore: {top_score:.4f} | Model: {model_used} | Mode: {retrieval_mode} | 2-Sec: {two_sec_disp} | QuoteRate: {q_rate_str} | WordShare: {metrics['quoted_word_share']:.1f}% | Latency: {int(elapsed*1000)}ms{flag}")
 
         except Exception as e:
             print(f"   -> Exception: {e}")
@@ -174,6 +208,15 @@ def run_evaluation():
     avg_score = sum(r["top_score"] for r in valid_results) / total
     grounded_results = [r for r in valid_results if r["chunks_count"] > 0]
     avg_overlap = (sum(r["section1_overlap_pct"] for r in grounded_results) / len(grounded_results)) if grounded_results else 0.0
+    
+    quote_rates = [r["quote_verbatim_rate"] for r in grounded_results if r.get("quote_verbatim_rate") is not None]
+    avg_quote_rate = (sum(quote_rates) / len(quote_rates)) if quote_rates else 0.0
+    avg_word_share = (sum(r.get("quoted_word_share", 0.0) for r in grounded_results) / len(grounded_results)) if grounded_results else 0.0
+
+    latencies = sorted([r["elapsed_ms"] for r in valid_results])
+    p50_latency = latencies[len(latencies) // 2] if latencies else 0
+    p95_idx = min(int(len(latencies) * 0.95), len(latencies) - 1) if latencies else 0
+    p95_latency = latencies[p95_idx] if latencies else 0
 
     print("\n" + "="*60)
     print("PHASE 1 VERBATIM EVALUATION SUMMARY")
@@ -184,7 +227,11 @@ def run_evaluation():
     print(f"General Fallback:         {fallback_count} ({fallback_count/total*100:.1f}%)")
     print(f"Two-Section Format Valid: {two_sec_count} ({two_sec_count/total*100:.1f}%)")
     print(f"Average Top Score:        {avg_score:.4f}")
-    print(f"Avg Section 1 Overlap:    {avg_overlap:.2f}%")
+    print(f"Avg 4-Gram Overlap:       {avg_overlap:.2f}%")
+    print(f"Avg Quote Verbatim Rate:  {avg_quote_rate:.2f}%")
+    print(f"Avg Quoted Word Share:    {avg_word_share:.2f}%")
+    print(f"Latency p50:              {p50_latency}ms")
+    print(f"Latency p95:              {p95_latency}ms")
     print("="*60)
 
     # Save detailed evaluation report
@@ -199,7 +246,9 @@ def run_evaluation():
                 "fallback_count": fallback_count,
                 "two_section_valid_pct": round(two_sec_count/total*100, 1),
                 "avg_top_score": round(avg_score, 4),
-                "avg_section1_overlap_pct": round(avg_overlap, 2)
+                "avg_section1_overlap_pct": round(avg_overlap, 2),
+                "avg_quote_verbatim_rate": round(avg_quote_rate, 2),
+                "avg_quoted_word_share": round(avg_word_share, 2)
             },
             "results": results
         }, f, indent=2)

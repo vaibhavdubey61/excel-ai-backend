@@ -22,7 +22,18 @@ if ROOT_DIR not in sys.path:
 
 # Force isolated staging DB
 STAGING_DB = os.path.join(ROOT_DIR, "data", "app_staging.db")
-os.environ["DB_PATH"] = STAGING_DB
+if not os.environ.get("DB_PATH"):
+    os.environ["DB_PATH"] = STAGING_DB
+
+# Abort safety guard: never run against production data/app.db unless ALLOW_PROD_DB=1
+resolved_db = os.path.abspath(os.environ.get("DB_PATH", STAGING_DB))
+prod_db = os.path.abspath(os.path.join(ROOT_DIR, "data", "app.db"))
+if resolved_db == prod_db and os.environ.get("ALLOW_PROD_DB") != "1":
+    sys.exit(f"CRITICAL SAFETY ABORT: Script attempted to run against production database ({resolved_db}). Set ALLOW_PROD_DB=1 to override.")
+
+import logging
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 # Load keys
 env_file = os.path.join(ROOT_DIR, ".env")
@@ -38,6 +49,7 @@ from cloud_vector_store import CloudVectorStore, PINECONE_INDEX_HOST
 from ai_service import AIService, clean_student_reply
 import hybrid_search
 import reranker
+from scripts.metrics import extract_section1, quote_verbatim_rate, quoted_word_share, compute_all_metrics
 
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
 PINECONE_KEY = os.getenv("PINECONE_API_KEY", "")
@@ -131,6 +143,11 @@ async def run_query_on_namespace(query: str, namespace: str, use_hybrid: bool = 
     reply = gen_res.get("reply", "")
     sec1 = extract_section1(reply)
     all_chunks_text = "\n".join([(c.get("content") or "") for c in top_chunks])
+    metrics = compute_all_metrics(sec1, all_chunks_text) if top_chunks else {
+        "quote_verbatim_rate": 0.0,
+        "quoted_word_share": 0.0,
+        "total_quotes": 0
+    }
     overlap_pct = compute_verbatim_overlap(sec1, all_chunks_text, n=4) if top_chunks else 0.0
 
     return {
@@ -142,6 +159,9 @@ async def run_query_on_namespace(query: str, namespace: str, use_hybrid: bool = 
         "generation_time_sec": gen_sec,
         "source": gen_res.get("source", "unknown"),
         "section1_overlap_pct": overlap_pct,
+        "quote_verbatim_rate": metrics["quote_verbatim_rate"],
+        "quoted_word_share": metrics["quoted_word_share"],
+        "total_quotes": metrics["total_quotes"],
         "chunk_sections": [c.get("section", "Page ?") for c in top_chunks[:3]],
         "reply_preview": reply[:200]
     }
@@ -170,7 +190,7 @@ async def main():
         # Test Namespace B: v2_verbatim (Staging Hybrid)
         print("  Evaluating Namespace B: 'v2_verbatim' (Hybrid BM25 + PyMuPDF)...")
         res_b = await run_query_on_namespace(q_text, namespace="v2_verbatim", use_hybrid=True)
-        print(f"    -> Score: {res_b['top_score']} | Mode: {res_b['source']} | Overlap: {res_b['section1_overlap_pct']}% | Table: {res_b['has_markdown_table']}")
+        print(f"    -> Score: {res_b['top_score']} | Mode: {res_b['source']} | Overlap: {res_b['section1_overlap_pct']}% | QuoteRate: {res_b['quote_verbatim_rate']}% | WordShare: {res_b['quoted_word_share']}% | Table: {res_b['has_markdown_table']}")
 
         comparison_results.append({
             "id": qid,
@@ -188,14 +208,20 @@ async def main():
     avg_score_b = sum(r["staging_verbatim"]["top_score"] for r in comparison_results) / len(comparison_results)
     avg_overlap_a = sum(r["legacy_production"]["section1_overlap_pct"] for r in comparison_results) / len(comparison_results)
     avg_overlap_b = sum(r["staging_verbatim"]["section1_overlap_pct"] for r in comparison_results) / len(comparison_results)
+    avg_quote_rate_a = sum(r["legacy_production"]["quote_verbatim_rate"] for r in comparison_results) / len(comparison_results)
+    avg_quote_rate_b = sum(r["staging_verbatim"]["quote_verbatim_rate"] for r in comparison_results) / len(comparison_results)
+    avg_word_share_a = sum(r["legacy_production"]["quoted_word_share"] for r in comparison_results) / len(comparison_results)
+    avg_word_share_b = sum(r["staging_verbatim"]["quoted_word_share"] for r in comparison_results) / len(comparison_results)
     tables_a = sum(1 for r in comparison_results if r["legacy_production"]["has_markdown_table"])
     tables_b = sum(1 for r in comparison_results if r["staging_verbatim"]["has_markdown_table"])
 
-    print(f"Metric                        | Legacy 'ca-inter' | Staging 'v2_verbatim' | Improvement")
+    print(f"Metric                        | Legacy 'ca-inter' | Staging 'v2_verbatim' | Difference")
     print(f"------------------------------|-------------------|-----------------------|------------")
-    print(f"Avg Top Chunk Score           | {avg_score_a:.4f}            | {avg_score_b:.4f}              | +{(avg_score_b - avg_score_a):.4f}")
-    print(f"Avg Section 1 Overlap %       | {avg_overlap_a:.2f}%            | {avg_overlap_b:.2f}%             | +{(avg_overlap_b - avg_overlap_a):.2f}%")
-    print(f"Markdown Tables Preserved     | {tables_a}/{len(comparison_results)}                 | {tables_b}/{len(comparison_results)}                   | +{tables_b - tables_a}")
+    print(f"Avg Top Chunk Score           | {avg_score_a:.4f}            | {avg_score_b:.4f}              | {(avg_score_b - avg_score_a):+.4f}")
+    print(f"Avg 4-Gram Overlap %          | {avg_overlap_a:.2f}%            | {avg_overlap_b:.2f}%             | {(avg_overlap_b - avg_overlap_a):+.2f}%")
+    print(f"Avg Quote Verbatim Rate %     | {avg_quote_rate_a:.2f}%            | {avg_quote_rate_b:.2f}%             | {(avg_quote_rate_b - avg_quote_rate_a):+.2f}%")
+    print(f"Avg Quoted Word Share %       | {avg_word_share_a:.2f}%            | {avg_word_share_b:.2f}%             | {(avg_word_share_b - avg_word_share_a):+.2f}%")
+    print(f"Markdown Tables Preserved     | {tables_a}/{len(comparison_results)}                 | {tables_b}/{len(comparison_results)}                   | {(tables_b - tables_a):+d}")
     print("=" * 70)
 
     # Save to JSON
