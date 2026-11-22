@@ -135,45 +135,18 @@ def detect_subject(file_path: str, course: str = "CA", level: str = "Foundation"
 
     return "General_Study_Material"
 
-def extract_chunks_from_pdf_stream(pdf_stream, doc_name: str, subject: str) -> (int, List[Dict[str, Any]]):
-    reader = pypdf.PdfReader(pdf_stream)
-    total_pages = len(reader.pages)
-    chunks = []
-    
-    for page_idx, page in enumerate(reader.pages):
-        try:
-            text = page.extract_text() or ""
-        except Exception:
-            text = ""
-        clean_text = re.sub(r'\s+', ' ', text).strip()
-        if len(clean_text) < 40:
-            continue
-            
-        words = clean_text.split()
-        chunk_size = 280
-        overlap = 35
-        start = 0
-        chunk_id = 0
-        while start < len(words):
-            end = min(start + chunk_size, len(words))
-            block = " ".join(words[start:end])
-            safe_name = re.sub(r'[^a-zA-Z0-9_]', '_', doc_name)
-            safe_id = f"{safe_name}_p{page_idx+1}_c{chunk_id}"
-            chunks.append({
-                "id": safe_id,
-                "subject": subject,
-                "doc_name": doc_name,
-                "section": f"Page {page_idx+1}",
-                "content": block
-            })
-            start += chunk_size - overlap
-            chunk_id += 1
-            
+from pdf_parser import extract_chunks_from_pdf_stream as parser_extract_chunks
+
+def extract_chunks_from_pdf_stream(pdf_stream, doc_name: str, subject: str, course: str = "CA", level: str = "Inter"):
+    """Unified PDF extraction routing through layout-aware PyMuPDF + pdfplumber parser."""
+    total_pages, chunks, needs_ocr = parser_extract_chunks(
+        pdf_stream, doc_name, subject=subject, course=course, level=level
+    )
     return total_pages, chunks
 
-async def process_pdf(doc_name: str, pdf_bytes: bytes, subject: str) -> Dict[str, Any]:
+async def process_pdf(doc_name: str, pdf_bytes: bytes, subject: str, course: str = "CA", level: str = "Inter") -> Dict[str, Any]:
     stream = io.BytesIO(pdf_bytes)
-    total_pages, chunks = extract_chunks_from_pdf_stream(stream, doc_name, subject)
+    total_pages, chunks = extract_chunks_from_pdf_stream(stream, doc_name, subject, course=course, level=level)
     
     if not chunks:
         return {"doc_name": doc_name, "pages": total_pages, "chunks": 0, "status": "skipped (no text)"}

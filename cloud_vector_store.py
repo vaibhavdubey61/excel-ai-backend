@@ -226,6 +226,10 @@ class CloudVectorStore:
                 "subject": c.get("subject", "General"),
                 "doc_name": c.get("doc_name", "Study_Material"),
                 "section": c.get("section", ""),
+                "section_or_standard": c.get("section_or_standard", ""),
+                "chapter": c.get("chapter", ""),
+                "page_start": int(c.get("page_start", 0)) if str(c.get("page_start", "")).isdigit() else 0,
+                "page_end": int(c.get("page_end", 0)) if str(c.get("page_end", "")).isdigit() else 0,
                 "topic": c.get("topic", ""),
                 "text": c.get("content", "")
             }
@@ -254,6 +258,13 @@ class CloudVectorStore:
                 if resp.status_code != 200:
                     raise Exception(f"Pinecone upsert failed {resp.status_code}: {resp.text}")
                 last_resp = resp.json()
+
+        # Simultaneously index into local SQLite FTS5 for hybrid BM25 search
+        try:
+            import hybrid_search
+            hybrid_search.index_chunks(chunks, namespace=namespace)
+        except Exception as fts_err:
+            print(f"[CloudVectorStore FTS sync notice]: {fts_err}")
 
         return last_resp
 
@@ -290,11 +301,16 @@ class CloudVectorStore:
             for r in results:
                 meta = r.get("metadata", {})
                 chunks.append({
+                    "id": r.get("id", ""),
                     "course": meta.get("course", ""),
                     "level": meta.get("level", ""),
                     "subject": meta.get("subject", ""),
                     "doc_name": meta.get("doc_name", ""),
                     "section": meta.get("section", ""),
+                    "section_or_standard": meta.get("section_or_standard", ""),
+                    "chapter": meta.get("chapter", ""),
+                    "page_start": meta.get("page_start", 0),
+                    "page_end": meta.get("page_end", 0),
                     "topic": meta.get("topic", ""),
                     "content": meta.get("text", ""),
                     "score": r.get("score", 0.0)

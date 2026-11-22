@@ -28,6 +28,9 @@ from rate_limiter import rate_limiter, get_rate_limiter, InMemoryFallbackLimiter
 import db
 import syllabus
 import video_service
+import hybrid_search
+import pdf_parser
+from pdf_parser import extract_chunks_from_pdf_stream
 import structlog
 import logging
 from guardrails import check_input_guardrails, SAFE_CANNED_RESPONSE
@@ -370,12 +373,17 @@ async def chat_endpoint(
             if search_query:
                 try:
                     raw_chunks = await asyncio.wait_for(
-                        cloud_store.query(search_query, namespace=ns, top_k=PINECONE_TOP_K),
-                        timeout=6.0
+                        hybrid_search.hybrid_retrieve(
+                            query=search_query,
+                            cloud_store=cloud_store,
+                            namespace=ns,
+                            top_k=PINECONE_TOP_K
+                        ),
+                        timeout=7.0
                     )
                     candidate_chunks = list(raw_chunks)
                 except Exception as e:
-                    logger.warning("Vector DB notice, checking local knowledge fallback", namespace=ns, error=str(e))
+                    logger.warning("Hybrid search notice, checking local knowledge fallback", namespace=ns, error=str(e))
                     retrieval_ok = False
 
                 if not candidate_chunks:
@@ -510,12 +518,17 @@ async def chat_endpoint(
     if search_query:
         try:
             raw_chunks = await asyncio.wait_for(
-                cloud_store.query(search_query, namespace=ns, top_k=PINECONE_TOP_K),
-                timeout=6.0
+                hybrid_search.hybrid_retrieve(
+                    query=search_query,
+                    cloud_store=cloud_store,
+                    namespace=ns,
+                    top_k=PINECONE_TOP_K
+                ),
+                timeout=7.0
             )
             candidate_chunks = list(raw_chunks)
         except Exception as e:
-            logger.warning("Vector DB notice, checking local knowledge fallback", namespace=ns, error=str(e))
+            logger.warning("Hybrid search notice, checking local knowledge fallback", namespace=ns, error=str(e))
             retrieval_ok = False
 
         if not candidate_chunks:
@@ -825,63 +838,6 @@ async def evaluate_endpoint(
 async def get_syllabus():
     """Returns the full syllabus hierarchy (course -> level -> subjects)."""
     return {"syllabus": syllabus.SYLLABUS}
-
-
-def extract_chunks_from_pdf_stream(
-    pdf_stream,
-    doc_name: str,
-    subject: str,
-    course: str = "",
-    level: str = ""
-) -> Tuple[int, List[Dict[str, Any]], bool]:
-    """
-    Extracts text chunks from PDF stream.
-    Prefixes each chunk with '[{subject} | {doc_name} | Page N]' to retain structural context.
-    Detects scanned image pages that yield no text and marks needs_ocr.
-    """
-    reader = pypdf.PdfReader(pdf_stream)
-    total_pages = len(reader.pages)
-    chunks = []
-    has_scanned_page = False
-
-    for page_idx, page in enumerate(reader.pages):
-        page_num = page_idx + 1
-        try:
-            text = page.extract_text() or ""
-        except Exception:
-            text = ""
-        clean_text = re.sub(r'\s+', ' ', text).strip()
-        if len(clean_text) < 40:
-            has_scanned_page = True
-            continue
-
-        words = clean_text.split()
-        chunk_size = 300
-        overlap = 40
-        start = 0
-        chunk_id = 0
-        prefix = f"[{subject} | {doc_name} | Page {page_num}]"
-
-        while start < len(words):
-            end = min(start + chunk_size, len(words))
-            block = " ".join(words[start:end])
-            full_chunk_text = f"{prefix}\n{block}"
-            safe_name = re.sub(r'[^a-zA-Z0-9_]', '_', doc_name)
-            safe_id = f"{safe_name}_p{page_num}_c{chunk_id}"
-            chunks.append({
-                "id": safe_id,
-                "subject": subject,
-                "doc_name": doc_name,
-                "section": f"Page {page_num}",
-                "course": course,
-                "level": level,
-                "topic": subject,
-                "content": full_chunk_text
-            })
-            start += chunk_size - overlap
-            chunk_id += 1
-
-    return total_pages, chunks, has_scanned_page
 
 
 async def process_ingestion_job(

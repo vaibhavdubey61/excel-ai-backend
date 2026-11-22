@@ -204,3 +204,16 @@ def get_reranker() -> CrossEncoderReranker:
     if _reranker_instance is None:
         _reranker_instance = CrossEncoderReranker()
     return _reranker_instance
+
+async def rerank(
+    query: str,
+    chunks: List[Dict[str, Any]],
+    top_k: int = 6,
+    min_score: float = 0.48
+) -> List[Dict[str, Any]]:
+    """Module-level convenience function for reranking chunks."""
+    return await get_reranker().rerank(query=query, chunks=chunks, top_k=top_k, min_score=min_score)
+
+def is_available() -> bool:
+    """Module-level convenience function for checking reranker readiness."""
+    return get_reranker().is_available()
