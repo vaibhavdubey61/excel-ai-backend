@@ -10,6 +10,8 @@ node_modules/
 excel-ai-mobile/node_modules/
 excel-ai-mobile/.expo/
 data/*.db
+*app_staging.db*
+eval_baseline.json
 *.exe
 *.apk
 *.zip
