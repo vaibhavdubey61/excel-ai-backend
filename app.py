@@ -21,7 +21,7 @@ import pypdf
 import psutil
 
 from rag_engine import RAGEngine, STUDY_MATERIALS_DIR
-from ai_service import AIService, clean_student_reply
+from ai_service import AIService, clean_student_reply, FALLBACK_DEMAND_MESSAGE
 from cloud_vector_store import CloudVectorStore, PINECONE_INDEX_HOST
 from ingest_materials import detect_subject
 from reranker import get_reranker, CrossEncoderReranker
@@ -479,6 +479,8 @@ async def chat_endpoint(
             candidate_chunks: List[Dict[str, Any]] = []
             stream_chunks: List[Dict[str, Any]] = []
             retrieval_ok = True
+            retrieval_errored = False
+            retrieval_meta: Dict[str, Any] = {}
 
             if search_query:
                 try:
@@ -489,7 +491,8 @@ async def chat_endpoint(
                             namespace=ns,
                             level=l_norm,
                             top_k=PINECONE_TOP_K,
-                            db_path=db.get_db_path()
+                            db_path=db.get_db_path(),
+                            meta=retrieval_meta
                         ),
                         timeout=25.0
                     )
@@ -503,6 +506,10 @@ async def chat_endpoint(
                         traceback=traceback.format_exc()
                     )
                     retrieval_ok = False
+                    retrieval_errored = True
+
+                if not retrieval_meta.get("dense_ok", True) and not retrieval_meta.get("fts_ok", True):
+                    retrieval_errored = True
 
                 local_rag_fallback_enabled = os.getenv("LOCAL_RAG_FALLBACK", "false").lower() in ("true", "1", "yes")
                 if not candidate_chunks and local_rag_fallback_enabled:
@@ -534,10 +541,11 @@ async def chat_endpoint(
                         logger.warning("Reranker warning", error=str(r_err))
                         stream_chunks = [c for c in candidate_chunks if c.get("score", 0.0) >= MIN_SCORE][:RERANK_TOP_K]
 
+            retrieval_degraded = bool(retrieval_meta.get("retrieval_degraded", False))
             top_rerank_score = max([float(c.get("rerank_score", 0.0)) for c in stream_chunks], default=0.0)
             top_score = top_rerank_score
             if not stream_chunks:
-                if not candidate_chunks:
+                if not candidate_chunks and retrieval_errored:
                     source_mode = "retrieval_error"
                     retrieval_mode = "retrieval_error"
                 else:
@@ -595,6 +603,7 @@ async def chat_endpoint(
                 debug_info = {
                     "source_mode": source_mode,
                     "retrieval_mode": retrieval_mode,
+                    "retrieval_degraded": retrieval_degraded,
                     "source": "material" if stream_chunks else "general",
                     "top_score": top_rerank_score,
                     "top_rerank_score": top_rerank_score,
@@ -619,8 +628,8 @@ async def chat_endpoint(
                 yield f"data: {json.dumps({'event': 'debug', 'debug': debug_info})}\n\n"
 
             # 4. Final completion event
-            yield f"data: {json.dumps({'event': 'done', 'reply': cleaned, 'source_mode': source_mode})}\n\n"
-            yield f"data: {json.dumps({'event': 'meta', 'source_mode': source_mode, 'retrieval_mode': retrieval_mode, 'top_score': round(top_score, 4)})}\n\n"
+            yield f"data: {json.dumps({'event': 'done', 'reply': cleaned, 'source_mode': source_mode, 'retrieval_degraded': retrieval_degraded})}\n\n"
+            yield f"data: {json.dumps({'event': 'meta', 'source_mode': source_mode, 'retrieval_mode': retrieval_mode, 'top_score': round(top_score, 4), 'retrieval_degraded': retrieval_degraded})}\n\n"
 
             # 5. Background log interaction
             try:
@@ -668,6 +677,8 @@ async def chat_endpoint(
     candidate_chunks: List[Dict[str, Any]] = []
     chunks: List[Dict[str, Any]] = []
     retrieval_ok = True
+    retrieval_errored = False
+    retrieval_meta: Dict[str, Any] = {}
     start_t = time.time()
 
     if search_query:
@@ -679,7 +690,8 @@ async def chat_endpoint(
                     namespace=ns,
                     level=l_norm,
                     top_k=PINECONE_TOP_K,
-                    db_path=db.get_db_path()
+                    db_path=db.get_db_path(),
+                    meta=retrieval_meta
                 ),
                 timeout=25.0
             )
@@ -693,6 +705,10 @@ async def chat_endpoint(
                 traceback=traceback.format_exc()
             )
             retrieval_ok = False
+            retrieval_errored = True
+
+        if not retrieval_meta.get("dense_ok", True) and not retrieval_meta.get("fts_ok", True):
+            retrieval_errored = True
 
         local_rag_fallback_enabled = os.getenv("LOCAL_RAG_FALLBACK", "false").lower() in ("true", "1", "yes")
         if not candidate_chunks and local_rag_fallback_enabled:
@@ -724,10 +740,11 @@ async def chat_endpoint(
                 logger.warning("Reranker warning", error=str(r_err))
                 chunks = [c for c in candidate_chunks if c.get("score", 0.0) >= MIN_SCORE][:RERANK_TOP_K]
 
+    retrieval_degraded = bool(retrieval_meta.get("retrieval_degraded", False))
     top_rerank_score = max([float(c.get("rerank_score", 0.0)) for c in chunks], default=0.0)
     top_score = top_rerank_score
     if not chunks:
-        if not candidate_chunks:
+        if not candidate_chunks and retrieval_errored:
             source_mode = "retrieval_error"
             retrieval_mode = "retrieval_error"
         else:
@@ -810,13 +827,15 @@ async def chat_endpoint(
 
     response_payload = {
         "reply": cleaned_reply,
-        "source_mode": source_mode
+        "source_mode": source_mode,
+        "retrieval_degraded": retrieval_degraded
     }
 
     if is_debug:
         response_payload["debug"] = {
             "source_mode": source_mode,
             "retrieval_mode": retrieval_mode,
+            "retrieval_degraded": retrieval_degraded,
             "source": source_mode,
             "top_score": float(top_rerank_score),
             "top_rerank_score": float(top_rerank_score),

@@ -10,6 +10,7 @@ node_modules/
 excel-ai-mobile/node_modules/
 excel-ai-mobile/.expo/
 data/*.db
+data/*.json
 *app_staging.db*
 eval_baseline.json
 eval_*.json
@@ -20,3 +21,4 @@ eval_*.json
 mobile_app/
 diff_vs_main.patch
 *.patch
+study_materials/

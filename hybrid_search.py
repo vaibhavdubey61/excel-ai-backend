@@ -195,10 +195,10 @@ def fts_search(
         """
         params: List[Any] = [fts_q]
         if namespace:
-            sql += " AND (namespace = ? OR namespace = '')"
+            sql += " AND namespace = ?"
             params.append(namespace)
         if level:
-            sql += " AND (LOWER(level) = LOWER(?) OR level = '')"
+            sql += " AND LOWER(level) = LOWER(?)"
             params.append(level)
 
         sql += " ORDER BY rank_score ASC LIMIT ?"
@@ -302,16 +302,21 @@ async def hybrid_retrieve(
     namespace: str = "",
     level: Optional[str] = None,
     top_k: int = 18,
-    db_path: Optional[str] = None
+    db_path: Optional[str] = None,
+    meta: Optional[Dict[str, Any]] = None
 ) -> List[Dict[str, Any]]:
     """
     Orchestrates dense Pinecone retrieval + local BM25 FTS retrieval concurrently,
     fusing them via Reciprocal Rank Fusion (RRF).
     Guarantees that FTS candidates are preserved even if dense vector retrieval times out or hits 429.
+    Tracks retrieval health and degraded status via optional meta dict.
     """
     dense_results: List[Dict[str, Any]] = []
+    dense_error: Optional[Exception] = None
+    fts_error: Optional[Exception] = None
 
     async def _fetch_dense() -> List[Dict[str, Any]]:
+        nonlocal dense_error
         if not cloud_store or not cloud_store.is_ready():
             return []
         try:
@@ -335,6 +340,7 @@ async def hybrid_retrieve(
                     logger.debug("Excluded junk/TOC chunk from Dense", doc_name=doc_name, reason=reason)
             return filtered
         except Exception as e:
+            dense_error = e
             logger.warning(
                 "Dense vector retrieval notice",
                 namespace=namespace,
@@ -344,6 +350,7 @@ async def hybrid_retrieve(
             return []
 
     def _fetch_fts() -> List[Dict[str, Any]]:
+        nonlocal fts_error
         try:
             return fts_search(
                 query=query,
@@ -353,6 +360,7 @@ async def hybrid_retrieve(
                 db_path=db_path
             )
         except Exception as e:
+            fts_error = e
             logger.warning(
                 "FTS retrieval error",
                 error_type=type(e).__name__,
@@ -367,6 +375,15 @@ async def hybrid_retrieve(
     fts_task = loop.run_in_executor(None, _fetch_fts)
 
     dense_results, fts_results = await asyncio.gather(dense_task, fts_task)
+
+    if meta is not None:
+        meta["dense_ok"] = dense_error is None
+        meta["fts_ok"] = fts_error is None
+        meta["dense_error"] = str(dense_error) if dense_error else None
+        meta["fts_error"] = str(fts_error) if fts_error else None
+        meta["dense_count"] = len(dense_results)
+        meta["fts_count"] = len(fts_results)
+        meta["retrieval_degraded"] = (dense_error is not None) and (len(fts_results) > 0)
 
     if not dense_results and not fts_results:
         return []

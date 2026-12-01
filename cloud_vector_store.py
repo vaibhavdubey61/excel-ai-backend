@@ -1,4 +1,5 @@
 import os
+import hashlib
 import logging
 from typing import List, Dict, Any, Optional
 import httpx
@@ -224,18 +225,25 @@ class CloudVectorStore:
 
         vectors = []
         for c, embedding in zip(chunks, embeddings):
+            content_str = c.get("content", "")
+            content_sha = c.get("content_sha256") or hashlib.sha256(content_str.encode("utf-8")).hexdigest()
             metadata = {
                 "course": c.get("course", ""),
                 "level": c.get("level", ""),
                 "subject": c.get("subject", "General"),
+                "sub_subject": c.get("sub_subject", ""),
                 "doc_name": c.get("doc_name", "Study_Material"),
+                "doc_type": c.get("doc_type", ""),
+                "edition": c.get("edition", ""),
+                "edition_source": c.get("edition_source", ""),
                 "section": c.get("section", ""),
                 "section_or_standard": c.get("section_or_standard", ""),
                 "chapter": c.get("chapter", ""),
                 "page_start": int(c.get("page_start", 0)) if str(c.get("page_start", "")).isdigit() else 0,
                 "page_end": int(c.get("page_end", 0)) if str(c.get("page_end", "")).isdigit() else 0,
                 "topic": c.get("topic", ""),
-                "text": c.get("content", "")
+                "content_sha256": content_sha,
+                "text": content_str
             }
             vectors.append({
                 "id": c["id"],
