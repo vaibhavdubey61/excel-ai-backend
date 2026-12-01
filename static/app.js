@@ -499,6 +499,9 @@ async function sendMessage() {
 
         const contentType = resp.headers.get("content-type") || "";
         let replyMarkdown = "";
+        let pdfExportFlag = false;
+        let pdfTarget = "current";
+        let finalAiBubble = null;
 
         if (contentType.includes("text/event-stream") && resp.body) {
             const loader = document.getElementById(loadingId);
@@ -532,13 +535,24 @@ async function sendMessage() {
                             }
                             replyMarkdown += payload.token;
                             updateAssistantBubble(aiBubble, replyMarkdown, false);
-                        } else if (payload.event === "done" && payload.reply) {
-                            replyMarkdown = payload.reply;
-                            if (!aiBubble) {
+                        } else if (payload.event === "done") {
+                            if (payload.reply) {
+                                replyMarkdown = payload.reply;
+                            }
+                            if (payload.pdf_export) {
+                                pdfExportFlag = true;
+                                if (payload.pdf_target) pdfTarget = payload.pdf_target;
+                            }
+                            if (!aiBubble && replyMarkdown) {
                                 if (loader) loader.remove();
                                 aiBubble = appendAssistantBubble(replyMarkdown, true);
-                            } else {
+                            } else if (aiBubble) {
                                 updateAssistantBubble(aiBubble, replyMarkdown, true);
+                            }
+                        } else if (payload.event === "meta") {
+                            if (payload.pdf_export) {
+                                pdfExportFlag = true;
+                                if (payload.pdf_target) pdfTarget = payload.pdf_target;
                             }
                         } else if (payload.error) {
                             replyMarkdown = payload.error;
@@ -554,6 +568,7 @@ async function sendMessage() {
             if (aiBubble) {
                 updateAssistantBubble(aiBubble, replyMarkdown, true);
             }
+            finalAiBubble = aiBubble;
         } else {
             let data = {};
             try {
@@ -565,6 +580,11 @@ async function sendMessage() {
             const loader = document.getElementById(loadingId);
             if (loader) loader.remove();
 
+            if (data.pdf_export) {
+                pdfExportFlag = true;
+                if (data.pdf_target) pdfTarget = data.pdf_target;
+            }
+
             replyMarkdown = data.reply || data.detail;
             if (!replyMarkdown) {
                 if (resp.status === 503) {
@@ -575,7 +595,7 @@ async function sendMessage() {
                     replyMarkdown = "I could not generate an answer right now. Please try again.";
                 }
             }
-            appendAssistantBubble(replyMarkdown, true);
+            finalAiBubble = appendAssistantBubble(replyMarkdown, true);
         }
 
         // Save assistant message to session
@@ -585,6 +605,10 @@ async function sendMessage() {
                 content: replyMarkdown
             });
             saveSessionsToStorage();
+        }
+
+        if (pdfExportFlag) {
+            highlightAndDownloadPdf(finalAiBubble, pdfTarget);
         }
 
     } catch (err) {
@@ -689,13 +713,14 @@ function formatAssistantMarkdown(markdownText) {
 function updateAssistantBubble(aiDiv, markdownText, finalize = false) {
     if (!aiDiv) return;
     const { cleanedText, renderedHtml } = formatAssistantMarkdown(markdownText);
+    aiDiv.dataset.markdown = cleanedText;
     const bodyEl = aiDiv.querySelector(".markdown-body");
     if (bodyEl) {
         bodyEl.innerHTML = renderedHtml;
     }
     if (finalize) {
-        aiDiv.querySelectorAll("[data-text]").forEach(el => el.setAttribute("data-text", escapeQuotes(cleanedText)));
-        aiDiv.querySelectorAll("[data-content]").forEach(el => el.setAttribute("data-content", escapeQuotes(cleanedText)));
+        aiDiv.querySelectorAll("[data-text]").forEach(el => el.setAttribute("data-text", cleanedText));
+        aiDiv.querySelectorAll("[data-content]").forEach(el => el.setAttribute("data-content", cleanedText));
         if (window.renderMathInElement) {
             try {
                 renderMathInElement(aiDiv, {
@@ -715,14 +740,15 @@ function updateAssistantBubble(aiDiv, markdownText, finalize = false) {
 function appendAssistantBubble(markdownText, scroll) {
     const container = document.getElementById("messages-container");
     const aiDiv = document.createElement("div");
-    aiDiv.className = "w-full";
+    aiDiv.className = "w-full assistant-message-bubble";
 
     const { cleanedText, renderedHtml } = formatAssistantMarkdown(markdownText);
+    aiDiv.dataset.markdown = cleanedText;
 
     aiDiv.innerHTML = `
         <div class="assistant-card w-full bg-[#262626] border border-[#383838] hover:border-[#484848] rounded-2xl p-5 md:p-6 shadow-sm space-y-4 transition-colors duration-200">
             <!-- Box Header -->
-            <div class="flex items-center justify-between pb-3 border-b border-[#333333]">
+            <div class="flex items-center justify-between pb-3 border-b border-[#333333] gap-2 flex-wrap">
                 <div class="flex items-center gap-2.5">
                     <div class="w-6 h-6 rounded-lg bg-[#303030] border border-[#444444] flex items-center justify-center text-amber-400 shadow-sm flex-shrink-0">
                         <i data-lucide="sparkles" class="w-3.5 h-3.5"></i>
@@ -732,6 +758,10 @@ function appendAssistantBubble(markdownText, scroll) {
                 <div class="flex items-center gap-1">
                     <button onclick="readAloud(this)" data-text="${escapeQuotes(cleanedText)}" title="Read Aloud" class="p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-[#323232] transition">
                         <i data-lucide="volume-2" class="w-3.5 h-3.5"></i>
+                    </button>
+                    <button onclick="downloadMessagePdf(this)" data-content="${escapeQuotes(cleanedText)}" title="Download PDF" class="download-pdf-btn px-2.5 py-1 rounded-lg text-neutral-300 hover:text-amber-300 hover:bg-[#323232] transition flex items-center gap-1.5 text-xs font-medium">
+                        <i data-lucide="file-down" class="w-3.5 h-3.5 text-amber-400"></i>
+                        <span>Download PDF</span>
                     </button>
                     <button onclick="copyToClipboard(this)" data-content="${escapeQuotes(cleanedText)}" title="Copy Answer" class="px-2.5 py-1 rounded-lg text-neutral-400 hover:text-white hover:bg-[#323232] transition flex items-center gap-1.5 text-xs font-medium">
                         <i data-lucide="copy" class="w-3.5 h-3.5"></i>
@@ -746,12 +776,18 @@ function appendAssistantBubble(markdownText, scroll) {
             </div>
 
             <!-- Box Bottom Actions -->
-            <div class="flex items-center justify-between pt-3 border-t border-[#333333] text-xs text-neutral-400">
+            <div class="flex items-center justify-between pt-3 border-t border-[#333333] text-xs text-neutral-400 gap-2 flex-wrap">
                 <span class="text-[11px] text-neutral-400">Excel AI Response</span>
-                <button onclick="copyToClipboard(this)" data-content="${escapeQuotes(cleanedText)}" class="hover:text-white transition flex items-center gap-1.5 text-[11px] font-medium text-neutral-400 hover:text-neutral-200">
-                    <i data-lucide="copy" class="w-3 h-3"></i>
-                    <span>Copy response</span>
-                </button>
+                <div class="flex items-center gap-3">
+                    <button onclick="downloadMessagePdf(this)" data-content="${escapeQuotes(cleanedText)}" class="download-pdf-btn hover:text-amber-300 transition flex items-center gap-1.5 text-[11px] font-medium text-neutral-300">
+                        <i data-lucide="file-down" class="w-3 h-3 text-amber-400"></i>
+                        <span>Download PDF</span>
+                    </button>
+                    <button onclick="copyToClipboard(this)" data-content="${escapeQuotes(cleanedText)}" class="hover:text-white transition flex items-center gap-1.5 text-[11px] font-medium text-neutral-400 hover:text-neutral-200">
+                        <i data-lucide="copy" class="w-3 h-3"></i>
+                        <span>Copy response</span>
+                    </button>
+                </div>
             </div>
         </div>
     `;
@@ -775,6 +811,90 @@ function appendAssistantBubble(markdownText, scroll) {
     lucide.createIcons();
     if (scroll) scrollChatToBottom();
     return aiDiv;
+}
+
+function _derivePdfTitle(markdown) {
+    const headingMatch = (markdown || "").match(/^#{1,3}\s+(.+)$/m);
+    if (headingMatch && headingMatch[1]) {
+        return headingMatch[1].replace(/[*_`]/g, "").trim().slice(0, 80);
+    }
+    const activeSession = chatSessions.find(s => s.id === currentSessionId);
+    if (activeSession && activeSession.title && activeSession.title !== "New Chat") {
+        return activeSession.title.slice(0, 80);
+    }
+    return "Excel AI Coach Study Notes";
+}
+
+async function downloadMessagePdf(btn) {
+    if (!btn) return;
+    const bubble = btn.closest(".assistant-message-bubble") || btn.closest(".assistant-card")?.parentElement;
+    const markdown = (bubble && bubble.dataset && bubble.dataset.markdown) || btn.getAttribute("data-content") || "";
+    if (!markdown.trim()) return;
+
+    const span = btn.querySelector("span");
+    const originalText = span ? span.innerText : "Download PDF";
+    if (span) span.innerText = "Generating PDF...";
+    btn.disabled = true;
+
+    try {
+        const level = localStorage.getItem("excel_user_level") || "Inter";
+        const title = _derivePdfTitle(markdown);
+        const resp = await fetch("/api/export/pdf", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                title: title,
+                markdown: markdown,
+                level: level,
+                subject: ""
+            })
+        });
+        if (!resp.ok) {
+            throw new Error(`Export failed (${resp.status})`);
+        }
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        const safeName = title.replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 48) || "icai_coach_notes";
+        a.href = url;
+        a.download = `${safeName}.pdf`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+
+        if (span) {
+            span.innerText = "PDF Ready!";
+            setTimeout(() => { span.innerText = originalText; }, 2000);
+        }
+    } catch (err) {
+        console.error("PDF export error:", err);
+        if (span) {
+            span.innerText = "Export Failed";
+            setTimeout(() => { span.innerText = originalText; }, 2000);
+        }
+    } finally {
+        btn.disabled = false;
+    }
+}
+
+function highlightAndDownloadPdf(currentBubble, pdfTarget) {
+    const bubbles = Array.from(document.querySelectorAll("#messages-container .assistant-message-bubble"));
+    let targetBubble = currentBubble;
+    if (pdfTarget === "previous" && bubbles.length >= 2) {
+        targetBubble = bubbles[bubbles.length - 2];
+    }
+    if (!targetBubble) return;
+
+    const pdfBtn = targetBubble.querySelector(".download-pdf-btn");
+    if (!pdfBtn) return;
+
+    pdfBtn.classList.add("bg-amber-500/20", "text-amber-300", "ring-1", "ring-amber-400");
+    setTimeout(() => {
+        pdfBtn.classList.remove("bg-amber-500/20", "text-amber-300", "ring-1", "ring-amber-400");
+    }, 5000);
+
+    downloadMessagePdf(pdfBtn);
 }
 
 function scrollChatToBottom() {

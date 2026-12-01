@@ -190,8 +190,8 @@ def clean_exam_math(text: str) -> str:
     s = s.replace(r'\[', '[').replace(r'\]', ']').replace(r'\(', '(').replace(r'\)', ')')
     # Clean unescaped remaining single $
     s = re.sub(r'\$([A-Za-z0-9_\[\]\(\)\s+\-*\/=]+)\$', r'\1', s)
-    # Clean double spaces
-    s = re.sub(r'[ \t]{2,}', ' ', s)
+    # Clean redundant inline double spaces without stripping markdown indentation
+    s = re.sub(r'(?<=\S)[ \t]{2,}', ' ', s)
     return s.strip()
 
 class MCQQuestion(BaseModel):
@@ -244,18 +244,22 @@ def clean_student_reply(text: str, allow_tips: bool = True) -> str:
     text = text.replace("NOT_IN_MATERIAL", "").strip()
     text = clean_exam_math(text)
 
-    # Strip unprompted repetitive coach tips block only if explicitly requested
+    # Strip unprompted repetitive coach tips block only if explicitly requested (never truncating subsequent sections)
     if not allow_tips:
-        text = re.sub(r'(?i)\n*(\*{1,2}|_{1,2})?(coach\'?s?\s+(exam\s+)?presentation\s+tip|examiner\'?s?\s+pro-?tip|faculty\s+presentation\s+tip|coach\'?s?\s+tip|exam\s+presentation\s+tip):?(\*{1,2}|_{1,2})?.*$', '', text, flags=re.DOTALL).strip()
+        text = re.sub(
+            r'(?im)\n*(\*{1,2}|_{1,2})?(coach\'?s?\s+(exam\s+)?presentation\s+tip|examiner\'?s?\s+pro-?tip|faculty\s+presentation\s+tip|coach\'?s?\s+tip|exam\s+presentation\s+tip):?(\*{1,2}|_{1,2})?[^\n]*(?:\n(?!#{1,6}\s|\*\*?(?:Question|Q\d)).*)*',
+            '',
+            text
+        ).strip()
 
     lines = text.split("\n")
     cleaned_lines = []
     for line in lines:
         l_lower = line.lower().strip()
-        # Only filter raw debug telemetry lines like "Top Score: 0.88" or "Score: 0.72"
+        # Only filter standalone raw debug telemetry lines like "Top Score: 0.88" or "Score: 0.72"
         if (
-            re.match(r"^(top\s+)?score:\s*0\.\d+", l_lower) or
-            l_lower.startswith("top score:")
+            re.match(r"^(top\s+)?score:\s*0\.\d+\s*$", l_lower) or
+            re.match(r"^top\s+score:\s*[0-9.]+\s*$", l_lower)
         ):
             continue
         cleaned_lines.append(line)
@@ -421,6 +425,286 @@ def detect_interaction_scenario(
 
     # 9. Default to Concept / Exam Doubt Resolution
     return "CONCEPT_DOUBT"
+
+
+STREAM_HTTP_TIMEOUT = httpx.Timeout(timeout=None, connect=15.0, read=60.0, write=30.0, pool=15.0)
+CALL_HTTP_TIMEOUT = httpx.Timeout(timeout=None, connect=15.0, read=90.0, write=30.0, pool=15.0)
+
+
+def detect_pdf_export_request(message: str) -> bool:
+    """Detects whether the student asked to export or download the response as a PDF."""
+    t = (message or "").strip().lower()
+    if not t or "pdf" not in t:
+        return False
+    patterns = (
+        r"\b(?:in|as|to|into)\s+(?:a\s+)?pdf(?:\s+format)?\b",
+        r"\b(?:export|download|convert|save|generate|create|make|give|send)\b.{0,35}\bpdf\b",
+        r"\bpdf\s+(?:please|pls|file|copy|download|format|version)\b",
+    )
+    return any(re.search(p, t) for p in patterns)
+
+
+def is_pure_pdf_export_followup(message: str) -> bool:
+    """True when the turn is solely asking to export the previous answer as PDF."""
+    if not detect_pdf_export_request(message):
+        return False
+    t = (message or "").strip().lower()
+    words = re.findall(r"[a-z0-9]+", t)
+    if len(words) > 12:
+        return False
+    allowed = {
+        "give", "me", "this", "that", "it", "answer", "reply", "notes", "solution",
+        "in", "as", "to", "into", "a", "the", "pdf", "format", "export", "download",
+        "convert", "save", "generate", "make", "send", "please", "pls", "file",
+        "copy", "can", "you", "for", "version",
+    }
+    return all(w in allowed for w in words)
+
+
+def _split_subparts(block: str) -> List[str]:
+    """Splits a single question block into lettered sub-parts (a), (b), ... if substantive."""
+    # Match (a) or a) at start of line or after whitespace, never after Section/Clause/Rule/u/s
+    pattern = re.compile(
+        r"(?:(?<=^)|(?<=\n)|(?<=\s))"
+        r"(?<!Section\s)(?<!Sec\.\s)(?<!Rule\s)(?<!Clause\s)(?<!Para\s)"
+        r"(?:\(([a-h])\)|([a-h])\))\s+",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    matches = list(pattern.finditer(block))
+    if len(matches) < 2:
+        return [block.strip()]
+
+    # Verify letter sequence starts near a/b to avoid matching arbitrary words
+    letters = [(m.group(1) or m.group(2) or "").lower() for m in matches]
+    if letters[0] not in ("a", "i"):
+        return [block.strip()]
+
+    preamble = block[: matches[0].start()].strip()
+    parts: List[str] = []
+    for idx, m in enumerate(matches):
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(block)
+        chunk = block[m.start() : end].strip()
+        if len(chunk) >= 15 and len(chunk.split()) >= 3:
+            if preamble and idx == 0 and len(preamble) < 120:
+                parts.append(f"{preamble} {chunk}".strip())
+            elif preamble and len(preamble) <= 15 and re.match(r"^(?:Q\.?\s*\d+|Question\s+\d+)", preamble, re.I):
+                parts.append(f"{preamble} {chunk}".strip())
+            else:
+                parts.append(chunk)
+
+    return parts if len(parts) >= 2 else [block.strip()]
+
+
+def split_test_paper_questions(message: str, max_questions: int = 10) -> List[str]:
+    """
+    Splits a multi-question or test-paper prompt into individual sub-questions (up to 10).
+    Avoids false splits on statutory references like 'Section 68(1) and (2)'.
+    """
+    text = (message or "").strip()
+    if not text:
+        return []
+
+    # Match Q1 / Q.1 / Question 1 / Que 1 or numbered 1. / 1) at start of line or sentence boundary
+    q_marker = re.compile(
+        r"(?:(?<=^)|(?<=\n)|(?<=\s))"
+        r"(?<!Section\s)(?<!Sec\.\s)(?<!Rule\s)(?<!Clause\s)(?<!Para\s)(?<!Article\s)(?<!AS\s)(?<!SA\s)(?<!Rs\.\s)"
+        r"(?:(?:Q\.?\s*(?:No\.?)?\s*|Question\s+|Que\.?\s*)(\d{1,2})\s*(?:[.:)\-]|(?=\([a-z]\))|\s)|"
+        r"(?:^|\n)\s*(\d{1,2})[\.\)]\s+|"
+        r"(?<=[.?!]\s)(\d{1,2})[\.\)]\s+(?=[A-Z]))",
+        re.IGNORECASE | re.MULTILINE,
+    )
+
+    matches = list(q_marker.finditer(text))
+    raw_blocks: List[str] = []
+
+    if len(matches) >= 2:
+        nums = [int(m.group(1) or m.group(2) or m.group(3)) for m in matches]
+        # Guard against random years/numbers like "2024. ... 2025."
+        if nums[0] <= 10 and len(set(nums)) >= 2:
+            for idx, m in enumerate(matches):
+                end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+                blk = text[m.start() : end].strip()
+                if blk:
+                    raw_blocks.append(blk)
+
+    if len(raw_blocks) >= 2:
+        expanded: List[str] = []
+        for blk in raw_blocks:
+            expanded.extend(_split_subparts(blk))
+        cleaned = [q.strip() for q in expanded if len(q.strip()) >= 10 and len(q.strip().split()) >= 3]
+        if len(cleaned) >= 2 and sum(1 for q in cleaned if len(q.split()) >= 4) >= 2:
+            return cleaned[:max_questions]
+
+    # Fallback: check top-level lettered sub-parts (a), (b), ... when >= 2 substantive questions
+    sub_parts = _split_subparts(text)
+    if len(sub_parts) >= 2 and sum(1 for q in sub_parts if len(q.split()) >= 4) >= 2:
+        return sub_parts[:max_questions]
+
+    return []
+
+
+def select_max_output_tokens(
+    message: str,
+    query_mode: str = "single",
+    scenario: str = "CONCEPT_DOUBT",
+) -> int:
+    """Chooses 4096 for standard answers and 8192 for test papers, full case studies, or long notes."""
+    if query_mode == "multi_paper":
+        return 8192
+    t = (message or "").strip()
+    if len(t.split()) >= 85:
+        return 8192
+    long_form_pattern = re.compile(
+        r"\b(?:"
+        r"case\s+stud(?:y|ies)|case\s+scenario|integrated\s+case|"
+        r"revision\s+notes|summary\s+notes|full\s+notes|detailed\s+notes|cheat\s+sheet|marathon|"
+        r"complete\s+(?:solution|answer|notes|chapter|paper)|"
+        r"whole\s+(?:test|paper|chapter)|full\s+(?:test|paper)|entire\s+(?:test|paper)|"
+        r"all\s+(?:provisions|questions|sub-?parts|variances)"
+        r")\b",
+        re.IGNORECASE,
+    )
+    if long_form_pattern.search(t):
+        return 8192
+    return 4096
+
+
+def classify_query_route(
+    message: str,
+    history: Optional[List[Dict[str, Any]]] = None,
+    has_image: bool = False,
+) -> Dict[str, Any]:
+    """
+    Lightweight query router executed before retrieval:
+      - 'multi_paper': numbered questions / multiple sub-parts / 'solve this whole test/paper'
+      - 'coach_followup': follow-up or study-coach prompts ('explain simpler', 'make revision notes', 'quiz me', etc.)
+      - 'single': single PYQ / statutory query using verbatim Section 1 + coaching Section 2
+    """
+    text = (message or "").strip()
+    t_low = text.lower()
+    scenario = detect_interaction_scenario(text, history=history, has_image=has_image)
+    wants_pdf = detect_pdf_export_request(text)
+
+    sub_questions = split_test_paper_questions(text, max_questions=10)
+    whole_paper_phrase = bool(
+        re.search(
+            r"\b(?:solve|answer)\s+(?:this\s+|the\s+)?(?:whole|entire|full|complete|all)\s+(?:test|paper|exam|mock|questions?)\b",
+            t_low,
+        )
+    )
+
+    if len(sub_questions) >= 2:
+        mode = "multi_paper"
+    elif whole_paper_phrase:
+        mode = "multi_paper"
+        if not sub_questions:
+            lines = [ln.strip() for ln in text.splitlines() if len(ln.strip().split()) >= 4]
+            sub_questions = lines[:10] if len(lines) >= 2 else [text]
+    else:
+        coach_phrases = (
+            "explain simpler", "explain in simple", "explain simply", "simpler words",
+            "simpler terms", "in simple words", "in layman", "layman terms", "eli5",
+            "make revision notes", "revision notes", "quick revision", "summary notes",
+            "cheat sheet", "flashcards", "flash cards", "break it down", "bullet points",
+            "mnemonic", "memory trick", "memory tip", "explain again", "tell me more",
+            "summarize this", "summarize that", "key takeaways",
+        )
+        is_explicit_coach = any(p in t_low for p in coach_phrases)
+        if is_explicit_coach or scenario in ("PRACTICE", "ANSWER_WRITING", "HINT_REQUEST", "GENERAL_CONVERSATION"):
+            mode = "coach_followup"
+        else:
+            mode = "single"
+
+    max_tokens = select_max_output_tokens(text, query_mode=mode, scenario=scenario)
+    return {
+        "mode": mode,
+        "sub_questions": sub_questions[:10],
+        "scenario": scenario,
+        "max_tokens": max_tokens,
+        "wants_pdf": wants_pdf,
+    }
+
+
+def _stitch_continuation(existing: str, addition: str) -> str:
+    """
+    Appends a MAX_TOKENS continuation chunk cleanly, trimming leading ellipses
+    and any short suffix/prefix overlap so sentences stitch without duplication.
+    """
+    if not addition:
+        return ""
+    add = addition
+    if add.lstrip().startswith("..."):
+        add = add.lstrip()[3:]
+    elif add.lstrip().startswith("…"):
+        add = add.lstrip()[1:]
+
+    if not existing or not add:
+        return add
+
+    tail = existing[-160:]
+    max_ov = min(len(tail), len(add), 120)
+    for ov in range(max_ov, 7, -1):
+        if tail[-ov:] == add[:ov]:
+            return add[ov:]
+    return add
+
+
+def format_grouped_paper_context(
+    context_chunks: List[Dict[str, Any]],
+    sub_questions: Optional[List[str]] = None,
+) -> str:
+    """
+    Formats deduplicated retrieved ICAI chunks grouped cleanly by question number
+    with explicit PDF filename and page citations.
+    """
+    if not context_chunks:
+        return ""
+
+    grouped: Dict[int, List[Dict[str, Any]]] = {}
+    for chunk in context_chunks:
+        q_indices = chunk.get("matched_questions") or [int(chunk.get("question_index") or 1)]
+        for q_idx in q_indices:
+            grouped.setdefault(int(q_idx), []).append(chunk)
+
+    seen_ids = set()
+    sections: List[str] = []
+
+    all_q_indices = sorted(
+        set(grouped.keys()) | (set(range(1, len(sub_questions) + 1)) if sub_questions else set())
+    )
+
+    for q_idx in all_q_indices:
+        q_label = ""
+        if sub_questions and 1 <= q_idx <= len(sub_questions):
+            q_label = f": {sub_questions[q_idx - 1]}"
+        lines = [f"=== QUESTION {q_idx}{q_label} ==="]
+        q_chunks = grouped.get(q_idx, [])
+        if not q_chunks:
+            lines.append("[No directly matching study material excerpts retrieved for this question.]")
+        else:
+            for c in q_chunks:
+                cid = c.get("id") or ""
+                doc_name = (c.get("doc_name") or "ICAI Study Material").strip()
+                p_start = c.get("page_start")
+                p_end = c.get("page_end")
+                if p_start and p_end and str(p_start) != str(p_end):
+                    p_str = f"Pages {p_start}-{p_end}"
+                elif p_start:
+                    p_str = f"Page {p_start}"
+                else:
+                    p_str = c.get("section") or ""
+                sec_std = (c.get("section_or_standard") or c.get("section") or "").strip()
+                header = f"[Source: {doc_name}, {p_str}" + (f" | {sec_std}" if sec_std else "") + "]"
+                if cid and cid in seen_ids:
+                    lines.append(f"{header} (Refer to excerpt already quoted above: {cid})")
+                    continue
+                if cid:
+                    seen_ids.add(cid)
+                body = (c.get("content") or c.get("text") or "").strip()
+                lines.append(f"{header}\n{body}")
+        sections.append("\n\n".join(lines))
+
+    return "\n\n".join(sections)
 
 
 ABBREVIATIONS = [
@@ -736,6 +1020,216 @@ Structure your response strictly in two distinct sections:
 - Highlight key exam pitfall traps, common student mistakes, or examiner tips.
 """
 
+    def _format_history_text(self, history: Optional[List[Dict[str, Any]]]) -> str:
+        """Formats the last 6 conversation turns for prompt injection."""
+        if not history:
+            return ""
+        history_text = "\n[Recent Conversation History]:\n"
+        for h in history[-6:]:
+            role_label = "Student" if h.get("role") in ("user", "student") else "Coach"
+            msg_body = h.get("text") or h.get("content") or ""
+            if msg_body:
+                history_text += f"{role_label}: {msg_body}\n"
+        return history_text + "\n"
+
+    async def _select_and_render_section_1(
+        self,
+        user_query: str,
+        context_chunks: List[Dict[str, Any]],
+        history_text: str,
+        images: List[Dict[str, str]],
+    ) -> Tuple[str, str, List[str]]:
+        """Runs extractive unit selection (Call 1) and renders deterministic verbatim Section 1."""
+        units_prompt_text, unit_map, chunk_meta_map = self.prepare_extractive_units(context_chunks)
+        available_ids = list(unit_map.keys())
+
+        selection_system = """You are an extractive unit selector for the ICAI CA AI Coach.
+Given the numbered units from the official study material excerpts and a student question, select the EXACT unit IDs that answer the question or provide statutory provisions.
+Output strictly valid JSON with this schema:
+{
+  "selected_units": ["C1.U1", "C1.U2", ...],
+  "missing_aspects": ""
+}
+CRITICAL RULES:
+1. Select all units needed to provide a complete, authoritative exam answer (include introductory rationale, all relevant bullet points, definitions, conditions, or table rows).
+2. Do NOT summarize, rewrite, or paraphrase. Only output the exact unit IDs from the provided text.
+3. If the excerpts do not contain any relevant information to answer the question, return {"selected_units": [], "missing_aspects": "NOT_IN_MATERIAL"}.
+"""
+        selection_prompt = f"""{history_text}[Numbered Study Material Excerpts]:
+{units_prompt_text}
+
+Student Query:
+{user_query}
+"""
+        raw_json = await self._call_llm(
+            prompt=selection_prompt,
+            images=images,
+            system_instruction=selection_system,
+            max_tokens=2048,
+            json_mode=True,
+        )
+        clean_json_str = raw_json.strip()
+        if clean_json_str.startswith("```json"):
+            clean_json_str = clean_json_str[7:]
+        elif clean_json_str.startswith("```"):
+            clean_json_str = clean_json_str[3:]
+        if clean_json_str.endswith("```"):
+            clean_json_str = clean_json_str[:-3]
+
+        data = json.loads(clean_json_str.strip())
+        selected_ids = [uid for uid in data.get("selected_units", []) if uid in unit_map]
+        missing_aspects = data.get("missing_aspects", "").strip()
+
+        if not selected_ids:
+            if missing_aspects == "NOT_IN_MATERIAL":
+                raise Exception("NOT_IN_MATERIAL")
+            selected_ids = [uid for uid in available_ids if uid.startswith("C1.")]
+
+        section_1_text = self.render_extractive_section_1(
+            selected_ids=selected_ids,
+            unit_map=unit_map,
+            chunk_meta_map=chunk_meta_map,
+        )
+        return clean_student_reply(section_1_text), missing_aspects, selected_ids
+
+    def _build_section2_prompts(
+        self,
+        user_query: str,
+        section_1_text: str,
+        missing_aspects: str,
+        scenario_instructions: str,
+    ) -> Tuple[str, str]:
+        """Builds system_instruction and prompt for Section 2 generation."""
+        call2_system = f"""{SYSTEM_PROMPT}
+
+{scenario_instructions}
+
+SECTION 2 GENERATION DIRECTIVES:
+1. You are strictly generating Section 2 (Simple Explanation & Exam Guidance).
+2. Start IMMEDIATELY with the header:
+   ### Section 2 — Simple Explanation & Exam Guidance
+3. STRICTLY DO NOT output '### Section 1' or repeat Section 1. Section 1 has already been provided.
+4. Deliver a student-friendly explanation strictly derived from and consistent with Section 1.
+5. For descriptive / theory questions: Provide practical memory tips, keyword highlights, or mnemonics to help the student score full marks in the exam.
+6. For practical / numerical questions: Show step-by-step working notes using clean commerce notation (×, ÷, ₹, +, -).
+7. If missing aspects were noted ('{missing_aspects}'), add a clear:
+   **Coverage Note**: [Explain any peripheral aspect].
+8. NEVER repeat or re-quote Section 1 verbatim in Section 2.
+"""
+        call2_prompt = f"""[Exact ICAI Study Material Provision Selected]:
+{section_1_text}
+
+Student Query:
+{user_query}
+"""
+        return call2_system, call2_prompt
+
+    def _build_multi_paper_prompts(
+        self,
+        user_query: str,
+        sub_questions: List[str],
+        context_chunks: Optional[List[Dict[str, Any]]],
+        course: str,
+        level: str,
+        history_text: str,
+    ) -> Tuple[str, str]:
+        """Builds system_instruction and prompt for complete multi-question test-paper solving."""
+        q_list = sub_questions if sub_questions else [user_query]
+        numbered_qs = "\n".join(f"{i}. {q}" for i, q in enumerate(q_list, start=1))
+        grouped_context = format_grouped_paper_context(context_chunks or [], q_list)
+
+        system_inst = f"""{SYSTEM_PROMPT}
+
+STUDENT LEVEL: The student is preparing for {course} {level}. Answer strictly within this level's syllabus, depth and exam pattern.
+
+CURRENT SCENARIO: FULL TEST-PAPER / MULTI-QUESTION SOLVER (MANDATORY COMPLETENESS)
+1. Answer EVERY SINGLE question and sub-part listed below ({len(q_list)} total) in exact sequential order.
+2. NEVER skip any question or sub-part, NEVER merge distinct questions, and NEVER write "similarly", "as above", or "left to the student".
+3. For EACH question:
+   - Start with a clear heading matching the question number/sub-part (e.g., `### Question 1` or `### Q1(a)`).
+   - Quote the exact statutory provision, section/sub-section number, accounting/auditing standard, monetary limit, or formula verbatim from the retrieved ICAI excerpts below, including exact PDF filename and page citations (e.g., `*(Source: filename.pdf, Page X)*`).
+   - Follow with complete step-by-step working notes, practical application, and final conclusion using clean business notation (×, ÷, ₹, +, -; NO raw LaTeX).
+4. If retrieved excerpts do not cover one specific sub-question, explicitly state for THAT sub-question only that no matching excerpt was retrieved and provide a complete standard {course} {level} syllabus solution — never omit the rest of the paper.
+"""
+        if grouped_context:
+            prompt = (
+                f"{history_text}[Questions to Answer Completely in Order ({len(q_list)} total)]:\n"
+                f"{numbered_qs}\n\n"
+                f"[Retrieved ICAI Study Material Context Grouped by Question]:\n"
+                f"{grouped_context}\n\n"
+                f"Full Student Prompt:\n{user_query}\n"
+            )
+        else:
+            prompt = (
+                f"{history_text}[Questions to Answer Completely in Order ({len(q_list)} total)]:\n"
+                f"{numbered_qs}\n\n"
+                f"Full Student Prompt:\n{user_query}\n"
+            )
+        return system_inst, prompt
+
+    def _build_coach_followup_prompts(
+        self,
+        user_query: str,
+        scenario: str,
+        scenario_instructions: str,
+        context_chunks: Optional[List[Dict[str, Any]]],
+        course: str,
+        level: str,
+        history_text: str,
+    ) -> Tuple[str, str]:
+        """Builds flexible ChatGPT-like coaching prompts grounded in history and ICAI excerpts."""
+        excerpts_str = ""
+        if context_chunks:
+            parts = []
+            for idx, c in enumerate(context_chunks, start=1):
+                doc_name = c.get("doc_name") or "ICAI Study Material"
+                p_start = c.get("page_start")
+                p_end = c.get("page_end")
+                p_lbl = (
+                    f"Pages {p_start}-{p_end}"
+                    if p_start and p_end and str(p_start) != str(p_end)
+                    else (f"Page {p_start}" if p_start else (c.get("section") or ""))
+                )
+                sec_lbl = c.get("section_or_standard") or c.get("section") or ""
+                parts.append(
+                    f"--- Excerpt {idx} ({doc_name}, {p_lbl}"
+                    + (f" | {sec_lbl}" if sec_lbl else "")
+                    + f") ---\n{(c.get('content') or c.get('text') or '').strip()}"
+                )
+            excerpts_str = "\n\n".join(parts)
+
+        if scenario in ("PRACTICE", "ANSWER_WRITING", "HINT_REQUEST"):
+            extra_rules = (
+                "GROUNDED RULES (PRACTICE / QUESTION GENERATION):\n"
+                "- Formulate authentic exam questions grounded in the conversation and study material excerpts below (if provided).\n"
+                "- STRICTLY DO NOT REVEAL THE ANSWERS, SOLUTIONS, OR WORKING NOTES IN THIS INITIAL TURN.\n"
+                "- Follow up warmly and naturally like a friend, asking if the student wants to attempt it or wants hints/model answers.\n"
+            )
+        else:
+            extra_rules = (
+                "COACHING & FOLLOW-UP DIRECTIVES (CONVERSATIONAL FLEXIBILITY):\n"
+                "- Respond naturally, warmly, and flexibly like ChatGPT (simplified explanations, structured revision notes, bullet points, mnemonics, or comparisons as requested).\n"
+                "- Do NOT force rigid Section 1 / Section 2 headers unless the student explicitly asked for them.\n"
+                "- Stay strictly consistent with and grounded in the conversation history and retrieved ICAI study material excerpts below.\n"
+                "- Preserve exact statutory section numbers, limits, time periods, and formulas with source/page citations where helpful.\n"
+                "- Use clean business math notation (×, ÷, ₹, +, -; NO raw LaTeX).\n"
+            )
+
+        system_inst = f"""{SYSTEM_PROMPT}
+
+{scenario_instructions}
+
+{extra_rules}"""
+        if excerpts_str:
+            prompt = (
+                f"{history_text}[Retrieved ICAI Study Material Excerpts]:\n"
+                f"{excerpts_str}\n\n"
+                f"Student Request:\n{user_query}\n"
+            )
+        else:
+            prompt = f"{history_text}Student Request:\n{user_query}\n"
+        return system_inst, prompt
+
     async def get_response(
         self,
         message: str,
@@ -744,60 +1238,43 @@ Structure your response strictly in two distinct sections:
         context_chunks: Optional[List[Dict[str, Any]]] = None,
         course: str = "CA",
         level: str = "Inter",
-        history: Optional[List[Dict[str, Any]]] = None
+        history: Optional[List[Dict[str, Any]]] = None,
+        route_info: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Level-aware answer generation with Grounded -> NOT_IN_MATERIAL -> General Knowledge fallback.
-        Supports Practice Drills, Answer-Writing Practice, Solution Requests, Submissions, and Doubts.
-        Returns dict: {"reply": str, "source": "material" | "general", "top_score": float, "model_used": str}.
+        Level-aware answer generation with query routing:
+        - single: Verbatim Section 1 + coaching Section 2 (or fallback if NOT_IN_MATERIAL)
+        - multi_paper: Concurrent multi-question solver answering every sub-part in order
+        - coach_followup: Natural conversational coaching grounded in history & ICAI excerpts
         """
         if not self.has_api_key():
             raise Exception("GEMINI_API_KEY is not configured.")
 
         top_score = max([c.get("score", 0.0) for c in (context_chunks or [])], default=0.0)
 
-        # Fail fast if external LLM circuit breaker is OPEN
         if self.circuit_breaker.current_state == "open":
             logger.warning("Circuit breaker is OPEN, returning fallback response immediately")
             return {
                 "reply": FALLBACK_DEMAND_MESSAGE,
                 "source": "circuit_breaker",
                 "top_score": float(top_score),
-                "model_used": "circuit-breaker-open"
+                "model_used": "circuit-breaker-open",
             }
 
-        # 1. Format conversation history (last 6 turns)
-        history_text = ""
-        if history:
-            history_text = "\n[Recent Conversation History]:\n"
-            for h in history[-6:]:
-                role_label = "Student" if h.get("role") in ["user", "student"] else "Coach"
-                msg_body = h.get("text") or h.get("content") or ""
-                if msg_body:
-                    history_text += f"{role_label}: {msg_body}\n"
-            history_text += "\n"
-
-        images = []
-        if image_base64:
-            images.append({
-                "mime_type": mime_type,
-                "data": image_base64
-            })
-
+        history_text = self._format_history_text(history)
+        images = [{"mime_type": mime_type, "data": image_base64}] if image_base64 else []
         user_query = message.strip() if message else "Please evaluate this student submission."
 
-        # Detect interaction scenario
-        scenario = detect_interaction_scenario(user_query, history=history, has_image=bool(image_base64))
+        route = route_info or classify_query_route(user_query, history=history, has_image=bool(image_base64))
+        query_mode = route.get("mode", "single")
+        scenario = route.get("scenario") or detect_interaction_scenario(user_query, history=history, has_image=bool(image_base64))
+        max_tokens = int(route.get("max_tokens") or select_max_output_tokens(user_query, query_mode=query_mode, scenario=scenario))
 
         level_prefix = f"STUDENT LEVEL: The student is preparing for {course} {level}. Answer strictly within this level's syllabus, depth and exam pattern. Do not use concepts from higher levels unless asked."
-
         scenario_instructions = self._get_scenario_instructions(scenario, course, level, level_prefix)
 
-        # Check if user explicitly forces internet / external research
-        forced_internet = is_forced_internet_query(user_query)
-
-        # 1. If forced internet research requested:
-        if forced_internet:
+        # 1. Explicit internet research
+        if is_forced_internet_query(user_query):
             web_results = []
             try:
                 search_term = f"ICAI {course} {level} {user_query}" if not any(w in user_query.lower() for w in ["icai", "icsi", "icmai"]) else user_query
@@ -829,156 +1306,126 @@ Student Query:
                         internet_prompt,
                         images=images,
                         system_instruction=internet_system,
-                        max_tokens=8192
+                        max_tokens=8192,
                     )
                     return {
                         "reply": clean_student_reply(raw_reply),
                         "source": "internet",
                         "top_score": float(top_score),
-                        "model_used": self.last_model_used
+                        "model_used": self.last_model_used,
                     }
                 except Exception as err:
                     logger.warning("Internet answer error, falling back to general knowledge", error=str(err))
 
-        # STEP 1: Grounded answer from study material excerpts if available
+        # 2. Multi-question / Full test-paper route
+        if query_mode == "multi_paper":
+            sys_inst, prompt_txt = self._build_multi_paper_prompts(
+                user_query=user_query,
+                sub_questions=route.get("sub_questions") or [],
+                context_chunks=context_chunks,
+                course=course,
+                level=level,
+                history_text=history_text,
+            )
+            raw_reply = await self._call_llm(
+                prompt_txt,
+                images=images,
+                system_instruction=sys_inst,
+                max_tokens=8192,
+            )
+            if raw_reply == FALLBACK_DEMAND_MESSAGE or self.circuit_breaker.current_state == "open":
+                return {
+                    "reply": FALLBACK_DEMAND_MESSAGE,
+                    "source": "circuit_breaker",
+                    "top_score": float(top_score),
+                    "model_used": "circuit-breaker-tripped",
+                }
+            return {
+                "reply": clean_student_reply(raw_reply),
+                "source": "material" if context_chunks else "fallback",
+                "top_score": float(top_score),
+                "model_used": self.last_model_used,
+            }
+
+        # 3. Follow-up / study-coach route
+        if query_mode == "coach_followup":
+            coach_scen_inst = self._get_scenario_instructions(
+                scenario, course, level, level_prefix, is_fallback=not bool(context_chunks)
+            )
+            sys_inst, prompt_txt = self._build_coach_followup_prompts(
+                user_query=user_query,
+                scenario=scenario,
+                scenario_instructions=coach_scen_inst,
+                context_chunks=context_chunks,
+                course=course,
+                level=level,
+                history_text=history_text,
+            )
+            raw_reply = await self._call_llm(
+                prompt_txt,
+                images=images,
+                system_instruction=sys_inst,
+                max_tokens=max_tokens,
+            )
+            if raw_reply == FALLBACK_DEMAND_MESSAGE or self.circuit_breaker.current_state == "open":
+                return {
+                    "reply": FALLBACK_DEMAND_MESSAGE,
+                    "source": "circuit_breaker",
+                    "top_score": float(top_score),
+                    "model_used": "circuit-breaker-tripped",
+                }
+            return {
+                "reply": clean_student_reply(raw_reply),
+                "source": "material" if context_chunks else "fallback",
+                "top_score": float(top_score),
+                "model_used": self.last_model_used,
+            }
+
+        # 4. Single PYQ / statutory query: existing verbatim Section 1 + coaching Section 2 pipeline
         if context_chunks and len(context_chunks) > 0:
-            excerpts_text = "\n\n".join([f"--- Excerpt {idx+1} ({c.get('section', '')}) ---\n{c.get('content', '')}" for idx, c in enumerate(context_chunks)])
+            try:
+                section_1_text, missing_aspects, selected_ids = await self._select_and_render_section_1(
+                    user_query=user_query,
+                    context_chunks=context_chunks,
+                    history_text=history_text,
+                    images=images,
+                )
+                call2_system, call2_prompt = self._build_section2_prompts(
+                    user_query=user_query,
+                    section_1_text=section_1_text,
+                    missing_aspects=missing_aspects,
+                    scenario_instructions=scenario_instructions,
+                )
+                raw_sec2 = await self._call_llm(
+                    prompt=call2_prompt,
+                    system_instruction=call2_system,
+                    max_tokens=max_tokens,
+                )
+                clean_sec2 = raw_sec2.strip()
+                if "### Section 2" in clean_sec2:
+                    clean_sec2 = clean_sec2[clean_sec2.index("### Section 2"):].strip()
+                elif not clean_sec2.startswith("### Section 2"):
+                    clean_sec2 = f"### Section 2 — Simple Explanation & Exam Guidance\n\n{clean_sec2}"
 
-            if scenario in ["ANSWER_WRITING", "PRACTICE"]:
-                grounded_system = f"""{SYSTEM_PROMPT}
+                full_reply = f"{section_1_text}\n\n{clean_sec2}"
+                retrieval_mode = "partial" if (missing_aspects and missing_aspects != "NOT_IN_MATERIAL") else "material"
 
-{scenario_instructions}
-
-GROUNDED RULES (PRACTICE / QUESTION GENERATION):
-- Use the excerpts provided below to formulate authentic exam questions based on the uploaded institute material.
-- If the excerpts do not contain relevant topic content to formulate questions, output exactly NOT_IN_MATERIAL.
-- STRICTLY DO NOT REVEAL THE ANSWERS, SOLUTIONS, OR WORKING NOTES IN THIS INITIAL TURN.
-- Follow up warmly and naturally like a friend, asking if the student wants to attempt it or wants hints/model answers.
-- Never mention files, excerpts, retrieval, or sources in your response. Speak naturally as a friend and mentor.
-"""
-            else:
-                try:
-                    # Extractive Verbatim Rendering: 100% exact ICAI sentences and bullets
-                    units_prompt_text, unit_map, chunk_meta_map = self.prepare_extractive_units(context_chunks)
-                    available_ids = list(unit_map.keys())
-
-                    selection_system = """You are an extractive unit selector for the ICAI CA AI Coach.
-Given the numbered units from the official study material excerpts and a student question, select the EXACT unit IDs that answer the question or provide statutory provisions.
-Output strictly valid JSON with this schema:
-{
-  "selected_units": ["C1.U1", "C1.U2", ...],
-  "missing_aspects": ""
-}
-CRITICAL RULES:
-1. Select all units needed to provide a complete, authoritative exam answer (include introductory rationale, all relevant bullet points, definitions, conditions, or table rows).
-2. Do NOT summarize, rewrite, or paraphrase. Only output the exact unit IDs from the provided text.
-3. If the excerpts do not contain any relevant information to answer the question, return {"selected_units": [], "missing_aspects": "NOT_IN_MATERIAL"}.
-"""
-                    selection_prompt = f"""{history_text}[Numbered Study Material Excerpts]:
-{units_prompt_text}
-
-Student Query:
-{user_query}
-"""
-                    raw_json = await self._call_llm(
-                        prompt=selection_prompt,
-                        images=images,
-                        system_instruction=selection_system,
-                        max_tokens=2048,
-                        json_mode=True
-                    )
-                    clean_json_str = raw_json.strip()
-                    if clean_json_str.startswith("```json"):
-                        clean_json_str = clean_json_str[7:]
-                    elif clean_json_str.startswith("```"):
-                        clean_json_str = clean_json_str[3:]
-                    if clean_json_str.endswith("```"):
-                        clean_json_str = clean_json_str[:-3]
-
-                    data = json.loads(clean_json_str.strip())
-                    selected_ids = [uid for uid in data.get("selected_units", []) if uid in unit_map]
-                    missing_aspects = data.get("missing_aspects", "").strip()
-
-                    if not selected_ids:
-                        if missing_aspects == "NOT_IN_MATERIAL":
-                            logger.info("Call 1 flagged NOT_IN_MATERIAL, falling back to general knowledge")
-                            raise Exception("NOT_IN_MATERIAL")
-                        selected_ids = [uid for uid in available_ids if uid.startswith("C1.")]
-
-                    # Deterministic Section 1 straight from raw chunk units
-                    section_1_text = self.render_extractive_section_1(
-                        selected_ids=selected_ids,
-                        unit_map=unit_map,
-                        chunk_meta_map=chunk_meta_map
-                    )
-                    section_1_text = clean_student_reply(section_1_text)
-
-                    # Call 2: Short Exam Tip / Simple Explanation strictly based on Section 1
-                    call2_system = f"""{SYSTEM_PROMPT}
-
-{scenario_instructions}
-
-SECTION 2 GENERATION DIRECTIVES:
-1. You are strictly generating Section 2 (Simple Explanation & Exam Guidance).
-2. Start IMMEDIATELY with the header:
-   ### Section 2 — Simple Explanation & Exam Guidance
-3. STRICTLY DO NOT output '### Section 1' or repeat Section 1. Section 1 has already been provided.
-4. Deliver a student-friendly explanation strictly derived from and consistent with Section 1.
-5. For descriptive / theory questions: Provide practical memory tips, keyword highlights, or mnemonics to help the student score full marks in the exam.
-6. For practical / numerical questions: Show step-by-step working notes using clean commerce notation (×, ÷, ₹, +, -).
-7. If missing aspects were noted ('{missing_aspects}'), add a clear:
-   **Coverage Note**: [Explain any peripheral aspect].
-8. NEVER repeat or re-quote Section 1 verbatim in Section 2.
-"""
-                    call2_prompt = f"""[Exact ICAI Study Material Provision Selected]:
-{section_1_text}
-
-Student Query:
-{user_query}
-"""
-                    raw_sec2 = await self._call_llm(
-                        prompt=call2_prompt,
-                        system_instruction=call2_system,
-                        max_tokens=4096
-                    )
-                    clean_sec2 = raw_sec2.strip()
-                    if "### Section 2" in clean_sec2:
-                        clean_sec2 = clean_sec2[clean_sec2.index("### Section 2"):].strip()
-                    elif not clean_sec2.startswith("### Section 2"):
-                        clean_sec2 = f"### Section 2 — Simple Explanation & Exam Guidance\n\n{clean_sec2}"
-
-                    full_reply = f"{section_1_text}\n\n{clean_sec2}"
-                    retrieval_mode = "partial" if (missing_aspects and missing_aspects != "NOT_IN_MATERIAL") else "material"
-
-                    return {
-                        "reply": clean_student_reply(full_reply),
-                        "source": retrieval_mode,
-                        "top_score": float(top_score),
-                        "model_used": self.last_model_used,
-                        "selected_units": selected_ids
-                    }
-                except Exception as e:
-                    if str(e) == "NOT_IN_MATERIAL":
-                        logger.info("Excerpts do not cover query, falling back to general knowledge")
-                    else:
-                        logger.warning("Extractive verbatim pipeline notice, falling back to general knowledge", error=str(e))
+                return {
+                    "reply": clean_student_reply(full_reply),
+                    "source": retrieval_mode,
+                    "top_score": float(top_score),
+                    "model_used": self.last_model_used,
+                    "selected_units": selected_ids,
+                }
+            except Exception as e:
+                if str(e) == "NOT_IN_MATERIAL":
+                    logger.info("Excerpts do not cover query, falling back to general knowledge")
+                else:
+                    logger.warning("Extractive verbatim pipeline notice, falling back to general knowledge", error=str(e))
 
         # STEP 2: General Knowledge Fallback
         fallback_scenario_instructions = self._get_scenario_instructions(scenario, course, level, level_prefix, is_fallback=True)
-        if scenario in ["ANSWER_WRITING", "PRACTICE"]:
-            general_system = f"""{SYSTEM_PROMPT}
-
-{fallback_scenario_instructions}
-
-GENERAL KNOWLEDGE RULES (PRACTICE / QUESTION GENERATION):
-- Formulate authentic, exam-standard questions for {course} {level} based on standard syllabus requirements.
-- STRICTLY DO NOT REVEAL THE ANSWERS, SOLUTIONS, OR WORKING NOTES IN THIS INITIAL TURN.
-- Follow up warmly and naturally like a friend, asking if the student wants to attempt it or wants hints/model answers.
-- Do NOT print any disclaimer or source text in the student-facing answer (never say 'Based on general knowledge' or 'From the study material').
-- Never mention files, excerpts, retrieval, or sources in your response. Speak naturally as a friend and mentor.
-"""
-        else:
-            general_system = f"""{SYSTEM_PROMPT}
+        general_system = f"""{SYSTEM_PROMPT}
 
 {fallback_scenario_instructions}
 
@@ -989,16 +1436,14 @@ GENERAL KNOWLEDGE RULES:
 - Do NOT print any disclaimer or source text in the student-facing answer (the official fallback notice banner is injected by the system).
 - Never mention files, excerpts, retrieval, or sources in your response. Answer as an authoritative coach.
 """
-
         general_prompt = f"""{history_text}Student Query:
 {user_query}
 """
-
         raw_reply = await self._call_llm(
             general_prompt,
             images=images,
             system_instruction=general_system,
-            max_tokens=8192
+            max_tokens=max_tokens,
         )
 
         if raw_reply == FALLBACK_DEMAND_MESSAGE or self.circuit_breaker.current_state == "open":
@@ -1006,16 +1451,15 @@ GENERAL KNOWLEDGE RULES:
                 "reply": FALLBACK_DEMAND_MESSAGE,
                 "source": "circuit_breaker",
                 "top_score": float(top_score),
-                "model_used": "circuit-breaker-tripped"
+                "model_used": "circuit-breaker-tripped",
             }
 
         return {
             "reply": clean_student_reply(raw_reply),
             "source": "fallback",
             "top_score": float(top_score),
-            "model_used": self.last_model_used
+            "model_used": self.last_model_used,
         }
-
 
     async def stream_response(
         self,
@@ -1025,165 +1469,99 @@ GENERAL KNOWLEDGE RULES:
         context_chunks: Optional[List[Dict[str, Any]]] = None,
         course: str = "CA",
         level: str = "Inter",
-        history: Optional[List[Dict[str, Any]]] = None
+        history: Optional[List[Dict[str, Any]]] = None,
+        route_info: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
         """
-        Streaming version of get_response: yields text tokens in real time as an async generator.
+        Streaming version of get_response: yields text tokens in real time with
+        query routing and automatic MAX_TOKENS continuation.
         """
         if not self.has_api_key():
             raise Exception("GEMINI_API_KEY is not configured.")
 
-        # Fail fast in streaming if circuit breaker is OPEN
         if self.circuit_breaker.current_state == "open":
             logger.warning("Circuit breaker is OPEN, yielding fallback response immediately")
             yield FALLBACK_DEMAND_MESSAGE
             return
 
-        # 1. Format conversation history (last 6 turns)
-        history_text = ""
-        if history:
-            history_text = "\n[Recent Conversation History]:\n"
-            for h in history[-6:]:
-                role_label = "Student" if h.get("role") in ["user", "student"] else "Coach"
-                msg_body = h.get("text") or h.get("content") or ""
-                if msg_body:
-                    history_text += f"{role_label}: {msg_body}\n"
-            history_text += "\n"
-
-        images = []
-        if image_base64:
-            images.append({
-                "mime_type": mime_type,
-                "data": image_base64
-            })
-
+        history_text = self._format_history_text(history)
+        images = [{"mime_type": mime_type, "data": image_base64}] if image_base64 else []
         user_query = message.strip() if message else "Please evaluate this student submission."
-        scenario = detect_interaction_scenario(user_query, history=history, has_image=bool(image_base64))
-        level_prefix = f"STUDENT LEVEL: The student is preparing for {course} {level}. Answer strictly within this level's syllabus, depth and exam pattern. Do not use concepts from higher levels unless asked."
 
+        route = route_info or classify_query_route(user_query, history=history, has_image=bool(image_base64))
+        query_mode = route.get("mode", "single")
+        scenario = route.get("scenario") or detect_interaction_scenario(user_query, history=history, has_image=bool(image_base64))
+        max_tokens = int(route.get("max_tokens") or select_max_output_tokens(user_query, query_mode=query_mode, scenario=scenario))
+
+        level_prefix = f"STUDENT LEVEL: The student is preparing for {course} {level}. Answer strictly within this level's syllabus, depth and exam pattern. Do not use concepts from higher levels unless asked."
         scenario_instructions = self._get_scenario_instructions(scenario, course, level, level_prefix)
 
-        # Grounded study material or general knowledge
+        # Multi-question test paper streaming
+        if query_mode == "multi_paper":
+            sys_inst, prompt_txt = self._build_multi_paper_prompts(
+                user_query=user_query,
+                sub_questions=route.get("sub_questions") or [],
+                context_chunks=context_chunks,
+                course=course,
+                level=level,
+                history_text=history_text,
+            )
+            async for token in self._stream_llm(
+                prompt_txt,
+                images=images,
+                system_instruction=sys_inst,
+                max_tokens=8192,
+            ):
+                yield token
+            return
+
+        # Follow-up / study-coach streaming
+        if query_mode == "coach_followup":
+            coach_scen_inst = self._get_scenario_instructions(
+                scenario, course, level, level_prefix, is_fallback=not bool(context_chunks)
+            )
+            sys_inst, prompt_txt = self._build_coach_followup_prompts(
+                user_query=user_query,
+                scenario=scenario,
+                scenario_instructions=coach_scen_inst,
+                context_chunks=context_chunks,
+                course=course,
+                level=level,
+                history_text=history_text,
+            )
+            async for token in self._stream_llm(
+                prompt_txt,
+                images=images,
+                system_instruction=sys_inst,
+                max_tokens=max_tokens,
+            ):
+                yield token
+            return
+
+        # Single query: existing verbatim Section 1 + coaching Section 2 streaming pipeline
         if context_chunks and len(context_chunks) > 0:
-            if scenario in ["ANSWER_WRITING", "PRACTICE"]:
-                excerpts_text = "\n\n".join([
-                    f"--- Excerpt {idx+1} ({c.get('section', '')}) ---\n{c.get('content', '')}"
-                    for idx, c in enumerate(context_chunks)
-                ])
-                system_instruction = f"""{SYSTEM_PROMPT}
-
-{scenario_instructions}
-
-GROUNDED RULES (PRACTICE / QUESTION GENERATION):
-- Use the excerpts provided below to formulate authentic exam questions based on the uploaded institute material.
-- If the excerpts do not contain relevant topic content to formulate questions, output exactly NOT_IN_MATERIAL.
-- STRICTLY DO NOT REVEAL THE ANSWERS, SOLUTIONS, OR WORKING NOTES IN THIS INITIAL TURN.
-- Follow up warmly and naturally like a friend, asking if the student wants to attempt it or wants hints/model answers.
-- Never mention files, excerpts, retrieval, or sources in your response. Speak naturally as a friend and mentor.
-"""
-                prompt = f"""{history_text}[Uploaded Institute Study Material Excerpts]:
-{excerpts_text}
-
-Student Query:
-{user_query}
-"""
-                async for token in self._stream_llm(
-                    prompt,
-                    images=images,
-                    system_instruction=system_instruction,
-                    max_tokens=8192
-                ):
-                    yield token
-                return
-
-            # Extractive Verbatim Pipeline for streaming on SSE
             try:
-                units_prompt_text, unit_map, chunk_meta_map = self.prepare_extractive_units(context_chunks)
-                available_ids = list(unit_map.keys())
-
-                selection_system = """You are an extractive unit selector for the ICAI CA AI Coach.
-Given the numbered units from the official study material excerpts and a student question, select the EXACT unit IDs that answer the question or provide statutory provisions.
-Output strictly valid JSON with this schema:
-{
-  "selected_units": ["C1.U1", "C1.U2", ...],
-  "missing_aspects": ""
-}
-CRITICAL RULES:
-1. Select all units needed to provide a complete, authoritative exam answer (include introductory rationale, all relevant bullet points, definitions, conditions, or table rows).
-2. Do NOT summarize, rewrite, or paraphrase. Only output the exact unit IDs from the provided text.
-3. If the excerpts do not contain any relevant information to answer the question, return {"selected_units": [], "missing_aspects": "NOT_IN_MATERIAL"}.
-"""
-                selection_prompt = f"""{history_text}[Numbered Study Material Excerpts]:
-{units_prompt_text}
-
-Student Query:
-{user_query}
-"""
-                raw_json = await self._call_llm(
-                    prompt=selection_prompt,
+                section_1_text, missing_aspects, _selected_ids = await self._select_and_render_section_1(
+                    user_query=user_query,
+                    context_chunks=context_chunks,
+                    history_text=history_text,
                     images=images,
-                    system_instruction=selection_system,
-                    max_tokens=2048,
-                    json_mode=True
                 )
-                clean_json_str = raw_json.strip()
-                if clean_json_str.startswith("```json"):
-                    clean_json_str = clean_json_str[7:]
-                elif clean_json_str.startswith("```"):
-                    clean_json_str = clean_json_str[3:]
-                if clean_json_str.endswith("```"):
-                    clean_json_str = clean_json_str[:-3]
-
-                data = json.loads(clean_json_str.strip())
-                selected_ids = [uid for uid in data.get("selected_units", []) if uid in unit_map]
-                missing_aspects = data.get("missing_aspects", "").strip()
-
-                if not selected_ids:
-                    if missing_aspects == "NOT_IN_MATERIAL":
-                        raise Exception("NOT_IN_MATERIAL")
-                    selected_ids = [uid for uid in available_ids if uid.startswith("C1.")]
-
-                # 1. Deterministic Section 1
-                section_1_text = self.render_extractive_section_1(
-                    selected_ids=selected_ids,
-                    unit_map=unit_map,
-                    chunk_meta_map=chunk_meta_map
-                )
-                section_1_text = clean_student_reply(section_1_text)
-
-                # Emit Section 1 deterministically to stream
                 yield section_1_text + "\n\n"
 
-                # 2. Stream Call 2: Short Exam Tip / Simple Explanation
-                call2_system = f"""{SYSTEM_PROMPT}
-
-{scenario_instructions}
-
-SECTION 2 GENERATION DIRECTIVES:
-1. You are strictly generating Section 2 (Simple Explanation & Exam Guidance).
-2. Start IMMEDIATELY with the header:
-   ### Section 2 — Simple Explanation & Exam Guidance
-3. STRICTLY DO NOT output '### Section 1' or repeat Section 1. Section 1 has already been provided.
-4. Deliver a student-friendly explanation strictly derived from and consistent with Section 1.
-5. For descriptive / theory questions: Provide practical memory tips, keyword highlights, or mnemonics to help the student score full marks in the exam.
-6. For practical / numerical questions: Show step-by-step working notes using clean commerce notation (×, ÷, ₹, +, -).
-7. If missing aspects were noted ('{missing_aspects}'), add a clear:
-   **Coverage Note**: [Explain any peripheral aspect].
-8. NEVER repeat or re-quote Section 1 verbatim in Section 2.
-"""
-                call2_prompt = f"""[Exact ICAI Study Material Provision Selected]:
-{section_1_text}
-
-Student Query:
-{user_query}
-"""
+                call2_system, call2_prompt = self._build_section2_prompts(
+                    user_query=user_query,
+                    section_1_text=section_1_text,
+                    missing_aspects=missing_aspects,
+                    scenario_instructions=scenario_instructions,
+                )
                 sec2_started = False
                 sec2_buffer = ""
                 async for token in self._stream_llm(
                     call2_prompt,
                     images=images,
                     system_instruction=call2_system,
-                    max_tokens=4096
+                    max_tokens=max_tokens,
                 ):
                     if sec2_started:
                         yield token
@@ -1192,8 +1570,7 @@ Student Query:
                     sec2_buffer += token
                     if "### Section 2" in sec2_buffer:
                         sec2_started = True
-                        sec2_part = sec2_buffer[sec2_buffer.index("### Section 2"):]
-                        yield sec2_part
+                        yield sec2_buffer[sec2_buffer.index("### Section 2"):]
                         sec2_buffer = ""
                     elif len(sec2_buffer) > 200 and "Section 1" not in sec2_buffer:
                         sec2_started = True
@@ -1210,9 +1587,9 @@ Student Query:
                 return
             except Exception as stream_err:
                 logger.warning("Extractive stream notice, falling back to standard stream", error=str(stream_err))
-        else:
-            fallback_scenario_instructions = self._get_scenario_instructions(scenario, course, level, level_prefix, is_fallback=True)
-            system_instruction = f"""{SYSTEM_PROMPT}
+
+        fallback_scenario_instructions = self._get_scenario_instructions(scenario, course, level, level_prefix, is_fallback=True)
+        system_instruction = f"""{SYSTEM_PROMPT}
 
 {fallback_scenario_instructions}
 
@@ -1221,15 +1598,14 @@ GENERAL KNOWLEDGE RULES:
 - Answer the student's question thoroughly and completely in ONE response using standard {course} {level} syllabus knowledge.
 - Never mention files, retrieval, or sources. Speak naturally as an expert faculty mentor.
 """
-            prompt = f"""{history_text}Student Query:
+        prompt = f"""{history_text}Student Query:
 {user_query}
 """
-
         async for token in self._stream_llm(
             prompt,
             images=images,
             system_instruction=system_instruction,
-            max_tokens=8192
+            max_tokens=max_tokens,
         ):
             yield token
 
@@ -1649,22 +2025,37 @@ Return STRICT JSON ONLY matching this exact schema:
                 return FALLBACK_DEMAND_MESSAGE
             raise
 
-    async def _call_gemini_api(
+    def _resolve_gemini_models(self, preferred_model: Optional[str] = None) -> Tuple[List[str], int]:
+        """Resolves ordered candidate Gemini models and per-model retry count."""
+        disable_failover = os.getenv("DISABLE_MODEL_FAILOVER", "false").lower() in ("true", "1", "yes")
+        pinned_model = os.getenv("PINNED_GEMINI_MODEL") or (self.models[0] if self.models else "gemini-flash-lite-latest")
+        if disable_failover:
+            return [pinned_model], 3
+
+        models_to_try = list(self.models)
+        for extra in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"):
+            if extra not in models_to_try:
+                models_to_try.append(extra)
+        if preferred_model and preferred_model in models_to_try:
+            models_to_try = [preferred_model] + [m for m in models_to_try if m != preferred_model]
+        return models_to_try, 1
+
+    def _build_gemini_payload(
         self,
         prompt: str,
         images: Optional[List[Dict[str, str]]] = None,
         system_instruction: str = "",
         max_tokens: int = 8192,
-        json_mode: bool = False
-    ) -> str:
-        """Calls Gemini with rapid fallback across candidate models to avoid 503 capacity limits."""
+        json_mode: bool = False,
+    ) -> Dict[str, Any]:
+        """Constructs a Gemini generateContent / streamGenerateContent request payload."""
         parts: List[Dict[str, Any]] = []
         if images:
             for img in images:
                 parts.append({
                     "inline_data": {
-                        "mime_type": img["mime_type"],
-                        "data": img["data"]
+                        "mime_type": img.get("mime_type", "image/jpeg"),
+                        "data": img.get("data", ""),
                     }
                 })
         parts.append({"text": prompt})
@@ -1678,33 +2069,38 @@ Return STRICT JSON ONLY matching this exact schema:
 
         payload: Dict[str, Any] = {
             "contents": [{"parts": parts}],
-            "generationConfig": gen_config
+            "generationConfig": gen_config,
         }
-
         if system_instruction:
-            payload["systemInstruction"] = {
-                "parts": [{"text": system_instruction}]
-            }
+            payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+        return payload
 
+    def _build_continuation_prompt(self, original_prompt: str, accumulated_text: str) -> str:
+        """Builds a seamless continuation prompt passing the exact tail of the prior response."""
+        tail = accumulated_text[-1500:]
+        return (
+            f"Original Request Context:\n{original_prompt[:1200]}\n\n"
+            f"Your previous response stopped due to output length at the exact tail below:\n"
+            f"<<<PREVIOUS_TAIL>>>\n{tail}\n<<<END_TAIL>>>\n\n"
+            f"Continue Seamlessly from the exact point after <<<END_TAIL>>>. "
+            f"Do NOT repeat any text already written, do NOT add greetings or meta-commentary, "
+            f"and complete all remaining points, working notes, or questions in full."
+        )
+
+    async def _gemini_generate_once(
+        self,
+        payload: Dict[str, Any],
+        preferred_model: Optional[str] = None,
+    ) -> Tuple[str, str, str]:
+        """Executes a single non-streaming Gemini generateContent call with model failover."""
+        models_to_try, max_attempts = self._resolve_gemini_models(preferred_model=preferred_model)
         last_error = None
-        disable_failover = os.getenv("DISABLE_MODEL_FAILOVER", "false").lower() in ("true", "1", "yes")
-        pinned_model = os.getenv("PINNED_GEMINI_MODEL") or (self.models[0] if self.models else "gemini-flash-lite-latest")
-
-        if disable_failover:
-            models_to_try = [pinned_model]
-            max_attempts = 3
-        else:
-            models_to_try = list(self.models)
-            for extra in ["gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"]:
-                if extra not in models_to_try:
-                    models_to_try.append(extra)
-            max_attempts = 1
 
         for model in models_to_try:
             for attempt in range(max_attempts):
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.api_key}"
                 try:
-                    async with httpx.AsyncClient(timeout=45.0) as client:
+                    async with httpx.AsyncClient(timeout=CALL_HTTP_TIMEOUT) as client:
                         resp = await client.post(url, json=payload)
                         if resp.status_code == 200:
                             result = resp.json()
@@ -1729,11 +2125,16 @@ Return STRICT JSON ONLY matching this exact schema:
                                 continue
 
                             self.last_model_used = model
-                            logger.info("Gemini model generated response", model=model, attempt=attempt+1)
-                            return full_text
+                            logger.info(
+                                "Gemini model generated response",
+                                model=model,
+                                attempt=attempt + 1,
+                                finish_reason=finish_reason,
+                            )
+                            return full_text, finish_reason, model
                         else:
                             last_error = f"Model {model} returned HTTP {resp.status_code}: {resp.text[:100]}"
-                            logger.warning("Gemini model unavailable", model=model, error=last_error, attempt=attempt+1)
+                            logger.warning("Gemini model unavailable", model=model, error=last_error, attempt=attempt + 1)
                             if resp.status_code == 429 and len(self.api_keys) > 1:
                                 self.active_key_index = (self.active_key_index + 1) % len(self.api_keys)
                                 self.api_key = self.api_keys[self.active_key_index]
@@ -1745,68 +2146,83 @@ Return STRICT JSON ONLY matching this exact schema:
                         logger.error("Gemini model call connection/DNS failure - failing fast", model=model, error=str(err))
                         raise err
                     last_error = f"Model {model} error: {err}"
-                    logger.error("Gemini model call failed", model=model, error=str(err), attempt=attempt+1)
+                    logger.error("Gemini model call failed", model=model, error=str(err), attempt=attempt + 1)
                     if attempt < max_attempts - 1:
                         await asyncio.sleep(1.5 * (attempt + 1))
 
         raise Exception(f"All Gemini models exhausted. Last error: {last_error}")
 
-    async def _stream_gemini_api(
+    async def _call_gemini_api(
         self,
         prompt: str,
         images: Optional[List[Dict[str, str]]] = None,
         system_instruction: str = "",
-        max_tokens: int = 8192
-    ) -> AsyncGenerator[str, None]:
-        """Streams tokens from Gemini API via Server-Sent Events (?alt=sse)."""
-        parts: List[Dict[str, Any]] = []
-        if images:
-            for img in images:
-                parts.append({
-                    "inline_data": {
-                        "mime_type": img.get("mime_type", "image/jpeg"),
-                        "data": img.get("data", "")
-                    }
-                })
-        parts.append({"text": prompt})
+        max_tokens: int = 8192,
+        json_mode: bool = False,
+        allow_continuation: bool = True,
+    ) -> str:
+        """
+        Calls Gemini with failover and automatic up-to-2 continuation passes
+        when finishReason == 'MAX_TOKENS' so answers never cut off mid-sentence.
+        """
+        payload = self._build_gemini_payload(
+            prompt=prompt,
+            images=images,
+            system_instruction=system_instruction,
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+        )
+        accumulated, finish_reason, used_model = await self._gemini_generate_once(payload)
 
-        gen_config: Dict[str, Any] = {
-            "temperature": self.temperature,
-            "maxOutputTokens": max_tokens,
-        }
+        if allow_continuation and not json_mode:
+            for cont_idx in range(2):
+                if finish_reason != "MAX_TOKENS":
+                    break
+                logger.info(
+                    "Gemini non-streaming hit MAX_TOKENS; issuing continuation call",
+                    continuation=cont_idx + 1,
+                    model=used_model,
+                )
+                cont_prompt = self._build_continuation_prompt(prompt, accumulated)
+                cont_payload = self._build_gemini_payload(
+                    prompt=cont_prompt,
+                    images=None,
+                    system_instruction=system_instruction,
+                    max_tokens=max_tokens,
+                    json_mode=False,
+                )
+                try:
+                    cont_text, finish_reason, used_model = await self._gemini_generate_once(
+                        cont_payload, preferred_model=used_model
+                    )
+                except Exception as cont_err:
+                    logger.warning("Gemini continuation call failed; returning accumulated output", error=str(cont_err))
+                    break
+                delta = _stitch_continuation(accumulated, cont_text)
+                if not delta:
+                    break
+                accumulated += delta
 
-        payload: Dict[str, Any] = {
-            "contents": [{"parts": parts}],
-            "generationConfig": gen_config
-        }
+        return accumulated
 
-        if system_instruction:
-            payload["systemInstruction"] = {
-                "parts": [{"text": system_instruction}]
-            }
-
+    async def _stream_gemini_once(
+        self,
+        payload: Dict[str, Any],
+        preferred_model: Optional[str] = None,
+    ) -> AsyncGenerator[Tuple[str, str], None]:
+        """Executes a single SSE streaming Gemini call yielding (text_chunk, finish_reason)."""
+        models_to_try, max_attempts = self._resolve_gemini_models(preferred_model=preferred_model)
         last_error = None
-        disable_failover = os.getenv("DISABLE_MODEL_FAILOVER", "false").lower() in ("true", "1", "yes")
-        pinned_model = os.getenv("PINNED_GEMINI_MODEL") or (self.models[0] if self.models else "gemini-flash-lite-latest")
-
-        if disable_failover:
-            models_to_try = [pinned_model]
-            max_attempts = 3
-        else:
-            models_to_try = list(self.models)
-            for extra in ["gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"]:
-                if extra not in models_to_try:
-                    models_to_try.append(extra)
-            max_attempts = 1
 
         for model in models_to_try:
             for attempt in range(max_attempts):
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse&key={self.api_key}"
                 try:
-                    async with httpx.AsyncClient(timeout=60.0) as client:
+                    async with httpx.AsyncClient(timeout=STREAM_HTTP_TIMEOUT) as client:
                         async with client.stream("POST", url, json=payload) as resp:
                             if resp.status_code == 200:
                                 yielded_any = False
+                                last_finish_reason = "UNKNOWN"
                                 async for line in resp.aiter_lines():
                                     line = line.strip()
                                     if not line or not line.startswith("data:"):
@@ -1818,23 +2234,26 @@ Return STRICT JSON ONLY matching this exact schema:
                                         chunk = json.loads(json_str)
                                         candidates = chunk.get("candidates", [])
                                         if candidates:
+                                            fr = candidates[0].get("finishReason")
+                                            if fr:
+                                                last_finish_reason = fr
                                             cand_parts = candidates[0].get("content", {}).get("parts", [])
                                             for p in cand_parts:
                                                 text_chunk = p.get("text", "")
                                                 if text_chunk:
                                                     yielded_any = True
-                                                    yield text_chunk
+                                                    yield text_chunk, last_finish_reason
                                     except Exception:
                                         continue
                                 if yielded_any:
                                     self.last_model_used = model
+                                    yield "", last_finish_reason
                                     return
-                                else:
-                                    last_error = f"Model {model} returned empty stream"
+                                last_error = f"Model {model} returned empty stream"
                             else:
                                 error_body = await resp.aread()
                                 last_error = f"Model {model} returned HTTP {resp.status_code}: {error_body[:100]}"
-                                logger.warning("Gemini stream notice", model=model, error=last_error, attempt=attempt+1)
+                                logger.warning("Gemini stream notice", model=model, error=last_error, attempt=attempt + 1)
                                 if resp.status_code == 429 and len(self.api_keys) > 1:
                                     self.active_key_index = (self.active_key_index + 1) % len(self.api_keys)
                                     self.api_key = self.api_keys[self.active_key_index]
@@ -1846,11 +2265,99 @@ Return STRICT JSON ONLY matching this exact schema:
                         logger.error("Gemini stream connection/DNS failure - failing fast", model=model, error=str(err))
                         raise err
                     last_error = f"Model {model} stream error: {err}"
-                    logger.error("Gemini stream failed", model=model, error=str(err), attempt=attempt+1)
+                    logger.error("Gemini stream failed", model=model, error=str(err), attempt=attempt + 1)
                     if attempt < max_attempts - 1:
                         await asyncio.sleep(1.5 * (attempt + 1))
 
         raise Exception(f"All Gemini models exhausted during streaming. Last error: {last_error}")
+
+    async def _stream_gemini_api(
+        self,
+        prompt: str,
+        images: Optional[List[Dict[str, str]]] = None,
+        system_instruction: str = "",
+        max_tokens: int = 8192,
+        allow_continuation: bool = True,
+    ) -> AsyncGenerator[str, None]:
+        """
+        Streams tokens from Gemini SSE (?alt=sse) with connect=15s, read=60s timeout
+        and up to 2 automatic continuation passes if finishReason == 'MAX_TOKENS'.
+        """
+        payload = self._build_gemini_payload(
+            prompt=prompt,
+            images=images,
+            system_instruction=system_instruction,
+            max_tokens=max_tokens,
+            json_mode=False,
+        )
+
+        accumulated = ""
+        last_finish_reason = "UNKNOWN"
+        async for text_chunk, fr in self._stream_gemini_once(payload):
+            if fr:
+                last_finish_reason = fr
+            if text_chunk:
+                accumulated += text_chunk
+                yield text_chunk
+
+        if not allow_continuation:
+            return
+
+        for cont_idx in range(2):
+            if last_finish_reason != "MAX_TOKENS":
+                break
+            logger.info(
+                "Gemini stream hit MAX_TOKENS; issuing continuation stream",
+                continuation=cont_idx + 1,
+                model=self.last_model_used,
+            )
+            cont_prompt = self._build_continuation_prompt(prompt, accumulated)
+            cont_payload = self._build_gemini_payload(
+                prompt=cont_prompt,
+                images=None,
+                system_instruction=system_instruction,
+                max_tokens=max_tokens,
+                json_mode=False,
+            )
+
+            startup_buf = ""
+            stitched_header = False
+            cont_finish_reason = "UNKNOWN"
+            cont_produced = False
+
+            try:
+                async for text_chunk, fr in self._stream_gemini_once(
+                    cont_payload, preferred_model=self.last_model_used
+                ):
+                    if fr:
+                        cont_finish_reason = fr
+                    if not text_chunk:
+                        continue
+                    cont_produced = True
+                    if not stitched_header:
+                        startup_buf += text_chunk
+                        if len(startup_buf) >= 100:
+                            delta = _stitch_continuation(accumulated, startup_buf)
+                            if delta:
+                                accumulated += delta
+                                yield delta
+                            stitched_header = True
+                    else:
+                        accumulated += text_chunk
+                        yield text_chunk
+
+                if not stitched_header and startup_buf:
+                    delta = _stitch_continuation(accumulated, startup_buf)
+                    if delta:
+                        accumulated += delta
+                        yield delta
+            except Exception as cont_err:
+                logger.warning("Gemini stream continuation failed; ending cleanly", error=str(cont_err))
+                break
+
+            last_finish_reason = cont_finish_reason
+            if not cont_produced:
+                break
 
     async def _stream_openai_api(
         self,
@@ -1879,7 +2386,7 @@ Return STRICT JSON ONLY matching this exact schema:
             "stream": True
         }
 
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=STREAM_HTTP_TIMEOUT) as client:
             async with client.stream("POST", url, json=payload, headers=headers) as resp:
                 if resp.status_code == 200:
                     async for line in resp.aiter_lines():

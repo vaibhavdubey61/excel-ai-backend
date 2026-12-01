@@ -21,7 +21,13 @@ import pypdf
 import psutil
 
 from rag_engine import RAGEngine, STUDY_MATERIALS_DIR
-from ai_service import AIService, clean_student_reply, FALLBACK_DEMAND_MESSAGE
+from ai_service import (
+    AIService,
+    clean_student_reply,
+    FALLBACK_DEMAND_MESSAGE,
+    classify_query_route,
+    is_pure_pdf_export_followup,
+)
 from cloud_vector_store import CloudVectorStore, PINECONE_INDEX_HOST
 from ingest_materials import detect_subject
 from reranker import get_reranker, CrossEncoderReranker
@@ -31,6 +37,7 @@ import syllabus
 import video_service
 import hybrid_search
 import pdf_parser
+import pdf_exporter
 from pdf_parser import extract_chunks_from_pdf_stream
 import structlog
 import logging
@@ -109,8 +116,9 @@ def is_pure_greeting(text: str) -> Tuple[bool, str]:
     return False, ""
 
 REFERENTIAL_FOLLOWUP_PATTERNS = [
-    re.compile(r'^(?:explain|elaborate|simplify|summarize|clarify|rephrase|repeat)\s+(?:again|more|this|that|further|it)?\b', re.IGNORECASE),
-    re.compile(r'^(?:give|show|provide)\s+(?:an?\s+)?(?:example|illustration|case|practical)\b', re.IGNORECASE),
+    re.compile(r'^(?:explain|elaborate|simplify|summarize|clarify|rephrase|repeat)\s*(?:again|more|this|that|further|it|simpler)?\b', re.IGNORECASE),
+    re.compile(r'^(?:give|show|provide|make|create|prepare)\s+(?:an?\s+)?(?:example|illustration|case|practical|(?:quick\s+|short\s+)?revision\s+notes|(?:summary\s+)?notes|flashcards)\b', re.IGNORECASE),
+    re.compile(r'^(?:quiz\s+me|test\s+me)\b', re.IGNORECASE),
     re.compile(r'^(?:what\s+about|how\s+about|and\s+what\s+about|what\s+if)\b', re.IGNORECASE),
     re.compile(r'^(?:why\s+so|can\s+you\s+explain|tell\s+me\s+more|break\s+it\s+down)\b', re.IGNORECASE),
     re.compile(r'^(?:is\s+there\s+any\s+(?:exception|limit|proviso|condition))\b', re.IGNORECASE),
@@ -251,6 +259,291 @@ def serve_ops():
     if os.path.exists(ops_path):
         return FileResponse(ops_path)
     return {"message": "Ops dashboard is loading."}
+
+
+async def _retrieve_and_rerank_context(
+    search_query: str,
+    route_info: Dict[str, Any],
+    ns: str,
+    l_norm: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool, bool, Dict[str, Any]]:
+    """
+    Executes single-query or concurrent multi-question hybrid retrieval + reranking.
+    Returns (candidate_chunks, final_chunks, retrieval_ok, retrieval_errored, retrieval_meta).
+    """
+    candidate_chunks: List[Dict[str, Any]] = []
+    final_chunks: List[Dict[str, Any]] = []
+    retrieval_ok = True
+    retrieval_errored = False
+    retrieval_meta: Dict[str, Any] = {}
+
+    if not search_query:
+        return candidate_chunks, final_chunks, retrieval_ok, retrieval_errored, retrieval_meta
+
+    query_mode = route_info.get("mode", "single")
+    sub_questions = route_info.get("sub_questions") or []
+
+    if query_mode == "multi_paper" and sub_questions:
+        sub_qs = sub_questions[:10]
+        sub_metas: List[Dict[str, Any]] = [{} for _ in sub_qs]
+        tasks = [
+            hybrid_search.hybrid_retrieve(
+                query=sq,
+                cloud_store=cloud_store,
+                namespace=ns,
+                level=l_norm,
+                top_k=5,
+                db_path=db.get_db_path(),
+                meta=sub_metas[idx],
+            )
+            for idx, sq in enumerate(sub_qs)
+        ]
+        try:
+            sub_results = await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=35.0,
+            )
+        except Exception as e:
+            logger.warning(
+                "Multi-paper concurrent retrieval timeout/error",
+                namespace=ns,
+                error=repr(e),
+            )
+            return [], [], False, True, {"dense_ok": False, "fts_ok": False, "retrieval_degraded": False}
+
+        merged_by_key: Dict[str, Dict[str, Any]] = {}
+        merged_order: List[str] = []
+        any_error = False
+
+        for q_idx, (sq, sub_res) in enumerate(zip(sub_qs, sub_results), start=1):
+            if isinstance(sub_res, Exception):
+                any_error = True
+                logger.warning("Sub-question retrieval error", q_idx=q_idx, error=repr(sub_res))
+                continue
+            sub_cands = list(sub_res or [])
+            candidate_chunks.extend(sub_cands)
+            if not sub_cands:
+                continue
+            try:
+                sub_ranked = await reranker.rerank(
+                    query=sq,
+                    chunks=sub_cands,
+                    top_k=4,
+                    min_rerank_score=MIN_RERANK_SCORE,
+                )
+            except Exception:
+                sub_ranked = [c for c in sub_cands if c.get("score", 0.0) >= MIN_SCORE][:4]
+                if not sub_ranked:
+                    sub_ranked = sub_cands[:3]
+
+            for c in sub_ranked:
+                key = str(
+                    c.get("id")
+                    or f"{c.get('doc_name', '')}:{c.get('page_start', '')}:{(c.get('content') or '')[:80]}"
+                )
+                if key in merged_by_key:
+                    existing = merged_by_key[key]
+                    if q_idx not in existing["matched_questions"]:
+                        existing["matched_questions"].append(q_idx)
+                    if float(c.get("rerank_score", c.get("score", 0.0))) > float(existing.get("rerank_score", existing.get("score", 0.0))):
+                        existing["rerank_score"] = c.get("rerank_score", existing.get("rerank_score"))
+                else:
+                    copy_c = dict(c)
+                    copy_c["question_index"] = q_idx
+                    copy_c["question_label"] = f"Q{q_idx}"
+                    copy_c["sub_question"] = sq
+                    copy_c["matched_questions"] = [q_idx]
+                    merged_by_key[key] = copy_c
+                    merged_order.append(key)
+
+        final_chunks = [merged_by_key[k] for k in merged_order]
+        dense_ok = any(m.get("dense_ok", True) for m in sub_metas) if not any_error else False
+        fts_ok = any(m.get("fts_ok", True) for m in sub_metas) if not any_error else False
+        retrieval_meta = {
+            "dense_ok": dense_ok,
+            "fts_ok": fts_ok,
+            "retrieval_degraded": any(m.get("retrieval_degraded", False) for m in sub_metas),
+            "sub_questions_count": len(sub_qs),
+        }
+        if not candidate_chunks and ((not dense_ok and not fts_ok) or any_error):
+            retrieval_ok = False
+            retrieval_errored = True
+        return candidate_chunks, final_chunks, retrieval_ok, retrieval_errored, retrieval_meta
+
+    # Single query or follow-up route
+    try:
+        raw_chunks = await asyncio.wait_for(
+            hybrid_search.hybrid_retrieve(
+                query=search_query,
+                cloud_store=cloud_store,
+                namespace=ns,
+                level=l_norm,
+                top_k=PINECONE_TOP_K,
+                db_path=db.get_db_path(),
+                meta=retrieval_meta,
+            ),
+            timeout=25.0,
+        )
+        candidate_chunks = list(raw_chunks)
+    except Exception as e:
+        logger.warning(
+            "Hybrid search notice, checking local knowledge fallback",
+            namespace=ns,
+            error_type=type(e).__name__,
+            error=repr(e),
+            traceback=traceback.format_exc(),
+        )
+        retrieval_ok = False
+        retrieval_errored = True
+
+    if not retrieval_meta.get("dense_ok", True) and not retrieval_meta.get("fts_ok", True):
+        retrieval_errored = True
+
+    local_rag_fallback_enabled = os.getenv("LOCAL_RAG_FALLBACK", "false").lower() in ("true", "1", "yes")
+    if not candidate_chunks and local_rag_fallback_enabled:
+        try:
+            local_results = local_rag.search(search_query, top_k=PINECONE_TOP_K)
+            for lr in local_results:
+                if lr.get("relevance_score", 0.0) >= 0.12:
+                    candidate_chunks.append({
+                        "doc_name": lr.get("doc_name", ""),
+                        "section": lr.get("section", ""),
+                        "content": lr.get("content", ""),
+                        "score": lr.get("relevance_score", 0.0),
+                        "subject": lr.get("subject", ""),
+                    })
+            if candidate_chunks:
+                logger.info("Local RAG fallback found candidate excerpts", count=len(candidate_chunks))
+        except Exception as l_err:
+            logger.warning("Local RAG notice", error=str(l_err))
+
+    if candidate_chunks:
+        try:
+            final_chunks = await reranker.rerank(
+                query=search_query,
+                chunks=candidate_chunks,
+                top_k=RERANK_TOP_K,
+                min_rerank_score=MIN_RERANK_SCORE,
+            )
+        except Exception as r_err:
+            logger.warning("Reranker warning", error=str(r_err))
+            final_chunks = [c for c in candidate_chunks if c.get("score", 0.0) >= MIN_SCORE][:RERANK_TOP_K]
+
+    return candidate_chunks, final_chunks, retrieval_ok, retrieval_errored, retrieval_meta
+
+
+def _resolve_source_mode(
+    chunks: List[Dict[str, Any]],
+    candidate_chunks: List[Dict[str, Any]],
+    retrieval_errored: bool,
+    circuit_state: str,
+) -> Tuple[str, str, float]:
+    """Computes source_mode, retrieval_mode, and top_score consistently."""
+    top_rerank_score = max([float(c.get("rerank_score", 0.0)) for c in chunks], default=0.0)
+    if not chunks:
+        if not candidate_chunks and retrieval_errored:
+            source_mode = "retrieval_error"
+            retrieval_mode = "retrieval_error"
+        else:
+            source_mode = "fallback"
+            retrieval_mode = "fallback"
+    elif top_rerank_score < MIN_RERANK_SCORE:
+        source_mode = "fallback"
+        retrieval_mode = "fallback"
+    elif top_rerank_score < PARTIAL_CUTOFF:
+        source_mode = "partial"
+        retrieval_mode = "partial"
+    else:
+        source_mode = "material"
+        retrieval_mode = "material"
+
+    if circuit_state == "open":
+        source_mode = "circuit_breaker"
+        retrieval_mode = "circuit_breaker"
+
+    return source_mode, retrieval_mode, top_rerank_score
+
+
+def _build_debug_payload(
+    source_mode: str,
+    retrieval_mode: str,
+    retrieval_degraded: bool,
+    top_rerank_score: float,
+    model_used: str,
+    candidate_chunks: List[Dict[str, Any]],
+    chunks: List[Dict[str, Any]],
+    query_mode: str = "single",
+) -> Dict[str, Any]:
+    return {
+        "source_mode": source_mode,
+        "retrieval_mode": retrieval_mode,
+        "retrieval_degraded": retrieval_degraded,
+        "query_mode": query_mode,
+        "source": "material" if chunks else "general",
+        "top_score": float(top_rerank_score),
+        "top_rerank_score": float(top_rerank_score),
+        "model_used": model_used,
+        "candidate_count": len(candidate_chunks),
+        "reranked": bool(reranker.is_available() and len(candidate_chunks) > 0),
+        "chunks_count": len(chunks),
+        "chunks": [
+            {
+                "id": c.get("id"),
+                "doc_name": c.get("doc_name"),
+                "section": c.get("section"),
+                "subject": c.get("subject"),
+                "dense_score": float(c.get("score", 0.0)),
+                "rerank_score": float(c.get("rerank_score", c.get("score", 0.0))),
+                "snippet": (c.get("content") or c.get("text") or "")[:300],
+                "content": (c.get("content") or c.get("text") or ""),
+            }
+            for c in chunks
+        ],
+    }
+
+
+def _log_chat_result(
+    c_norm: str,
+    l_norm: str,
+    question_txt: str,
+    answer_txt: str,
+    source_mode: str,
+    top_score: float,
+    retrieval_ok: bool,
+    model_used: str,
+    start_t: float,
+    chunks: List[Dict[str, Any]],
+    retrieval_mode: str,
+) -> None:
+    try:
+        resp_time_ms = int(round(time.time() - start_t, 3) * 1000)
+        retrieved_chunks_json = json.dumps([
+            {
+                "id": c.get("id"),
+                "doc_name": c.get("doc_name"),
+                "section": c.get("section"),
+                "dense_score": float(c.get("score", 0.0)),
+                "rerank_score": float(c.get("rerank_score", c.get("score", 0.0))),
+            }
+            for c in chunks
+        ]) if chunks else ""
+        db.log_chat_interaction(
+            timestamp=datetime.now().isoformat(),
+            course=c_norm,
+            level=l_norm,
+            question=question_txt,
+            answer_preview=answer_txt[:200],
+            source=source_mode if source_mode in ("greeting", "retrieval_error", "circuit_breaker") else ("material" if chunks else "general"),
+            top_score=top_score,
+            retrieval_ok=retrieval_ok,
+            model_used=model_used,
+            response_time_ms=resp_time_ms,
+            retrieved_chunks=retrieved_chunks_json,
+            reranked=1 if any(c.get("reranked") for c in chunks) else 0,
+            retrieval_mode=retrieval_mode,
+        )
+    except Exception as log_err:
+        logger.warning("Chat log warning", error=str(log_err))
 
 @app.post("/api/chat")
 async def chat_endpoint(
@@ -445,13 +738,45 @@ async def chat_endpoint(
         )
         user_text = f"{lecture_ctx}Student's Doubt: {user_text}"
 
-    # 1. Retrieval query building with Follow-up Drift Prevention
-    search_query = user_text
-    if image_b64 and len(user_text.split()) < 4:
+    # 1. Pure PDF export follow-up ("give me this in PDF" / "export as PDF")
+    has_prior_assistant = any(
+        (m.get("role") in ("assistant", "coach", "bot")) and (m.get("text") or m.get("content"))
+        for m in parsed_history
+    )
+    if has_prior_assistant and is_pure_pdf_export_followup(user_text):
+        export_reply = "Your PDF is being prepared for download! You can also click **Download PDF** on the response card anytime."
+        if is_streaming:
+            async def pdf_export_stream():
+                yield f"data: {json.dumps({'event': 'status', 'message': 'Preparing PDF download...'})}\n\n"
+                yield f"data: {json.dumps({'token': export_reply})}\n\n"
+                yield f"data: {json.dumps({'event': 'done', 'reply': export_reply, 'source_mode': 'material', 'retrieval_degraded': False, 'pdf_export': True, 'pdf_target': 'previous'})}\n\n"
+                yield f"data: {json.dumps({'event': 'meta', 'source_mode': 'material', 'retrieval_mode': 'material', 'top_score': 1.0, 'retrieval_degraded': False, 'pdf_export': True, 'pdf_target': 'previous'})}\n\n"
+            return StreamingResponse(
+                pdf_export_stream(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+            )
+        return {
+            "reply": export_reply,
+            "source_mode": "material",
+            "retrieval_degraded": False,
+            "pdf_export": True,
+            "pdf_target": "previous",
+        }
+
+    # 2. Query routing & Retrieval query building with Follow-up Drift Prevention
+    effective_text = user_text
+    if image_b64 and len(user_text.split()) < 10:
         extracted_question = await ai.extract_question_from_image(image_b64, mime_type=mime_type)
         if extracted_question:
-            search_query = f"{user_text} {extracted_question}".strip()
-    elif parsed_history and is_referential_followup(user_text):
+            effective_text = f"{user_text}\n{extracted_question}".strip()
+
+    route_info = classify_query_route(effective_text, history=parsed_history, has_image=bool(image_b64))
+    wants_pdf = bool(route_info.get("wants_pdf", False))
+    pdf_target = "current"
+
+    search_query = effective_text
+    if parsed_history and (is_referential_followup(user_text) or (route_info["mode"] == "coach_followup" and len(user_text.split()) <= 8)):
         # Anchor to the last substantive query (not previous follow-ups) from the last 4-6 user turns
         substantive_anchor = ""
         user_turns = [
@@ -460,7 +785,7 @@ async def chat_endpoint(
             if item.get("role") in ["user", "student"]
         ]
         for past_text in reversed(user_turns[-6:]):
-            if not is_referential_followup(past_text):
+            if not is_referential_followup(past_text) and not is_pure_pdf_export_followup(past_text):
                 is_g, _ = is_pure_greeting(past_text)
                 if not is_g and len(past_text.split()) >= 3:
                     substantive_anchor = past_text.strip()
@@ -472,115 +797,33 @@ async def chat_endpoint(
     if is_streaming:
         async def chat_sse_stream():
             start_t = time.time()
-            # Event 1: Immediate notification to the student
             yield f"data: {json.dumps({'event': 'status', 'message': 'Searching knowledge base...'})}\n\n"
 
             ns = syllabus.namespace(c_norm, l_norm)
-            candidate_chunks: List[Dict[str, Any]] = []
-            stream_chunks: List[Dict[str, Any]] = []
-            retrieval_ok = True
-            retrieval_errored = False
-            retrieval_meta: Dict[str, Any] = {}
-
-            if search_query:
-                try:
-                    raw_chunks = await asyncio.wait_for(
-                        hybrid_search.hybrid_retrieve(
-                            query=search_query,
-                            cloud_store=cloud_store,
-                            namespace=ns,
-                            level=l_norm,
-                            top_k=PINECONE_TOP_K,
-                            db_path=db.get_db_path(),
-                            meta=retrieval_meta
-                        ),
-                        timeout=25.0
-                    )
-                    candidate_chunks = list(raw_chunks)
-                except Exception as e:
-                    logger.warning(
-                        "Hybrid search notice, checking local knowledge fallback",
-                        namespace=ns,
-                        error_type=type(e).__name__,
-                        error=repr(e),
-                        traceback=traceback.format_exc()
-                    )
-                    retrieval_ok = False
-                    retrieval_errored = True
-
-                if not retrieval_meta.get("dense_ok", True) and not retrieval_meta.get("fts_ok", True):
-                    retrieval_errored = True
-
-                local_rag_fallback_enabled = os.getenv("LOCAL_RAG_FALLBACK", "false").lower() in ("true", "1", "yes")
-                if not candidate_chunks and local_rag_fallback_enabled:
-                    try:
-                        local_results = local_rag.search(search_query, top_k=PINECONE_TOP_K)
-                        for lr in local_results:
-                            if lr.get("relevance_score", 0.0) >= 0.12:
-                                candidate_chunks.append({
-                                    "doc_name": lr.get("doc_name", ""),
-                                    "section": lr.get("section", ""),
-                                    "content": lr.get("content", ""),
-                                    "score": lr.get("relevance_score", 0.0),
-                                    "subject": lr.get("subject", "")
-                                })
-                        if candidate_chunks:
-                            logger.info("Local RAG fallback found candidate excerpts", count=len(candidate_chunks))
-                    except Exception as l_err:
-                        logger.warning("Local RAG notice", error=str(l_err))
-
-                if candidate_chunks:
-                    try:
-                        stream_chunks = await reranker.rerank(
-                            query=search_query,
-                            chunks=candidate_chunks,
-                            top_k=RERANK_TOP_K,
-                            min_rerank_score=MIN_RERANK_SCORE
-                        )
-                    except Exception as r_err:
-                        logger.warning("Reranker warning", error=str(r_err))
-                        stream_chunks = [c for c in candidate_chunks if c.get("score", 0.0) >= MIN_SCORE][:RERANK_TOP_K]
-
+            candidate_chunks, stream_chunks, retrieval_ok, retrieval_errored, retrieval_meta = (
+                await _retrieve_and_rerank_context(search_query, route_info, ns, l_norm)
+            )
             retrieval_degraded = bool(retrieval_meta.get("retrieval_degraded", False))
-            top_rerank_score = max([float(c.get("rerank_score", 0.0)) for c in stream_chunks], default=0.0)
-            top_score = top_rerank_score
-            if not stream_chunks:
-                if not candidate_chunks and retrieval_errored:
-                    source_mode = "retrieval_error"
-                    retrieval_mode = "retrieval_error"
-                else:
-                    source_mode = "fallback"
-                    retrieval_mode = "fallback"
-            elif top_rerank_score < MIN_RERANK_SCORE:
-                source_mode = "fallback"
-                retrieval_mode = "fallback"
-            elif top_rerank_score < PARTIAL_CUTOFF:
-                source_mode = "partial"
-                retrieval_mode = "partial"
-            else:
-                source_mode = "material"
-                retrieval_mode = "material"
-
-            if ai.circuit_breaker.current_state == "open":
-                source_mode = "circuit_breaker"
-                retrieval_mode = "circuit_breaker"
+            source_mode, retrieval_mode, top_score = _resolve_source_mode(
+                stream_chunks, candidate_chunks, retrieval_errored, ai.circuit_breaker.current_state
+            )
 
             if stream_chunks:
                 yield f"data: {json.dumps({'event': 'status', 'message': f'Found {len(stream_chunks)} relevant excerpts. Formulating answer...'})}\n\n"
             elif source_mode == "fallback":
                 yield f"data: {json.dumps({'token': FALLBACK_BANNER})}\n\n"
 
-            # 3. Stream tokens from LLM
             collected_tokens = []
             try:
                 async for token in ai.stream_response(
-                    message=user_text,
+                    message=effective_text,
                     image_base64=image_b64 if image_b64 else None,
                     mime_type=mime_type,
                     context_chunks=stream_chunks,
                     course=c_norm,
                     level=l_norm,
-                    history=parsed_history
+                    history=parsed_history,
+                    route_info=route_info,
                 ):
                     collected_tokens.append(token)
                     yield f"data: {json.dumps({'token': token})}\n\n"
@@ -600,67 +843,20 @@ async def chat_endpoint(
                 cleaned = FALLBACK_BANNER + cleaned
 
             if is_debug:
-                debug_info = {
-                    "source_mode": source_mode,
-                    "retrieval_mode": retrieval_mode,
-                    "retrieval_degraded": retrieval_degraded,
-                    "source": "material" if stream_chunks else "general",
-                    "top_score": top_rerank_score,
-                    "top_rerank_score": top_rerank_score,
-                    "model_used": ai.last_model_used,
-                    "candidate_count": len(candidate_chunks),
-                    "reranked": bool(reranker.is_available() and len(candidate_chunks) > 0),
-                    "chunks_count": len(stream_chunks),
-                    "chunks": [
-                        {
-                            "id": c.get("id"),
-                            "doc_name": c.get("doc_name"),
-                            "section": c.get("section"),
-                            "subject": c.get("subject"),
-                            "dense_score": float(c.get("score", 0.0)),
-                            "rerank_score": float(c.get("rerank_score", c.get("score", 0.0))),
-                            "snippet": (c.get("content") or c.get("text") or "")[:300],
-                            "content": (c.get("content") or c.get("text") or "")
-                        }
-                        for c in stream_chunks
-                    ]
-                }
+                debug_info = _build_debug_payload(
+                    source_mode, retrieval_mode, retrieval_degraded, top_score,
+                    ai.last_model_used, candidate_chunks, stream_chunks,
+                    query_mode=route_info.get("mode", "single"),
+                )
                 yield f"data: {json.dumps({'event': 'debug', 'debug': debug_info})}\n\n"
 
-            # 4. Final completion event
-            yield f"data: {json.dumps({'event': 'done', 'reply': cleaned, 'source_mode': source_mode, 'retrieval_degraded': retrieval_degraded})}\n\n"
-            yield f"data: {json.dumps({'event': 'meta', 'source_mode': source_mode, 'retrieval_mode': retrieval_mode, 'top_score': round(top_score, 4), 'retrieval_degraded': retrieval_degraded})}\n\n"
+            yield f"data: {json.dumps({'event': 'done', 'reply': cleaned, 'source_mode': source_mode, 'retrieval_degraded': retrieval_degraded, 'pdf_export': wants_pdf, 'pdf_target': pdf_target})}\n\n"
+            yield f"data: {json.dumps({'event': 'meta', 'source_mode': source_mode, 'retrieval_mode': retrieval_mode, 'top_score': round(top_score, 4), 'retrieval_degraded': retrieval_degraded, 'pdf_export': wants_pdf, 'pdf_target': pdf_target})}\n\n"
 
-            # 5. Background log interaction
-            try:
-                resp_time = round(time.time() - start_t, 3)
-                retrieved_chunks_json = json.dumps([
-                    {
-                        "id": c.get("id"),
-                        "doc_name": c.get("doc_name"),
-                        "section": c.get("section"),
-                        "dense_score": float(c.get("score", 0.0)),
-                        "rerank_score": float(c.get("rerank_score", c.get("score", 0.0)))
-                    }
-                    for c in stream_chunks
-                ]) if stream_chunks else ""
-                db.log_chat_interaction(
-                    timestamp=datetime.now().isoformat(),
-                    course=c_norm,
-                    level=l_norm,
-                    question=user_text or search_query,
-                    answer_preview=cleaned[:200],
-                    source="material" if stream_chunks else "general",
-                    top_score=top_score,
-                    retrieval_ok=retrieval_ok,
-                    model_used=ai.last_model_used,
-                    response_time_ms=int(resp_time * 1000),
-                    retrieved_chunks=retrieved_chunks_json,
-                    reranked=1 if any(c.get("reranked") for c in stream_chunks) else 0,
-                    retrieval_mode=retrieval_mode
-                )
-            except Exception as log_err:
-                logger.warning("Chat log warning", error=str(log_err))
+            _log_chat_result(
+                c_norm, l_norm, user_text or search_query, cleaned, source_mode,
+                top_score, retrieval_ok, ai.last_model_used, start_t, stream_chunks, retrieval_mode,
+            )
 
         return StreamingResponse(
             chat_sse_stream(),
@@ -668,152 +864,44 @@ async def chat_endpoint(
             headers={
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
-                "X-Accel-Buffering": "no"
-            }
+                "X-Accel-Buffering": "no",
+            },
         )
 
     # Non-streaming path (for TestClient, evaluation scripts, and admin workflows)
     ns = syllabus.namespace(c_norm, l_norm)
-    candidate_chunks: List[Dict[str, Any]] = []
-    chunks: List[Dict[str, Any]] = []
-    retrieval_ok = True
-    retrieval_errored = False
-    retrieval_meta: Dict[str, Any] = {}
     start_t = time.time()
-
-    if search_query:
-        try:
-            raw_chunks = await asyncio.wait_for(
-                hybrid_search.hybrid_retrieve(
-                    query=search_query,
-                    cloud_store=cloud_store,
-                    namespace=ns,
-                    level=l_norm,
-                    top_k=PINECONE_TOP_K,
-                    db_path=db.get_db_path(),
-                    meta=retrieval_meta
-                ),
-                timeout=25.0
-            )
-            candidate_chunks = list(raw_chunks)
-        except Exception as e:
-            logger.warning(
-                "Hybrid search notice, checking local knowledge fallback",
-                namespace=ns,
-                error_type=type(e).__name__,
-                error=repr(e),
-                traceback=traceback.format_exc()
-            )
-            retrieval_ok = False
-            retrieval_errored = True
-
-        if not retrieval_meta.get("dense_ok", True) and not retrieval_meta.get("fts_ok", True):
-            retrieval_errored = True
-
-        local_rag_fallback_enabled = os.getenv("LOCAL_RAG_FALLBACK", "false").lower() in ("true", "1", "yes")
-        if not candidate_chunks and local_rag_fallback_enabled:
-            try:
-                local_results = local_rag.search(search_query, top_k=PINECONE_TOP_K)
-                for lr in local_results:
-                    if lr.get("relevance_score", 0.0) >= 0.12:
-                        candidate_chunks.append({
-                            "doc_name": lr.get("doc_name", ""),
-                            "section": lr.get("section", ""),
-                            "content": lr.get("content", ""),
-                            "score": lr.get("relevance_score", 0.0),
-                            "subject": lr.get("subject", "")
-                        })
-                if candidate_chunks:
-                    logger.info("Local RAG fallback found candidate excerpts", count=len(candidate_chunks))
-            except Exception as l_err:
-                logger.warning("Local RAG notice", error=str(l_err))
-
-        if candidate_chunks:
-            try:
-                chunks = await reranker.rerank(
-                    query=search_query,
-                    chunks=candidate_chunks,
-                    top_k=RERANK_TOP_K,
-                    min_rerank_score=MIN_RERANK_SCORE
-                )
-            except Exception as r_err:
-                logger.warning("Reranker warning", error=str(r_err))
-                chunks = [c for c in candidate_chunks if c.get("score", 0.0) >= MIN_SCORE][:RERANK_TOP_K]
-
+    candidate_chunks, chunks, retrieval_ok, retrieval_errored, retrieval_meta = (
+        await _retrieve_and_rerank_context(search_query, route_info, ns, l_norm)
+    )
     retrieval_degraded = bool(retrieval_meta.get("retrieval_degraded", False))
-    top_rerank_score = max([float(c.get("rerank_score", 0.0)) for c in chunks], default=0.0)
-    top_score = top_rerank_score
-    if not chunks:
-        if not candidate_chunks and retrieval_errored:
-            source_mode = "retrieval_error"
-            retrieval_mode = "retrieval_error"
-        else:
-            source_mode = "fallback"
-            retrieval_mode = "fallback"
-    elif top_rerank_score < MIN_RERANK_SCORE:
-        source_mode = "fallback"
-        retrieval_mode = "fallback"
-    elif top_rerank_score < PARTIAL_CUTOFF:
-        source_mode = "partial"
-        retrieval_mode = "partial"
-    else:
-        source_mode = "material"
-        retrieval_mode = "material"
-
-    if ai.circuit_breaker.current_state == "open":
-        source_mode = "circuit_breaker"
-        retrieval_mode = "circuit_breaker"
+    source_mode, retrieval_mode, top_score = _resolve_source_mode(
+        chunks, candidate_chunks, retrieval_errored, ai.circuit_breaker.current_state
+    )
 
     try:
         res = await ai.get_response(
-            message=user_text,
+            message=effective_text,
             image_base64=image_b64 if image_b64 else None,
             mime_type=mime_type,
             context_chunks=chunks,
             course=c_norm,
             level=l_norm,
-            history=parsed_history
+            history=parsed_history,
+            route_info=route_info,
         )
     except Exception as e:
         logger.error("AI chat error", error=str(e))
         raise HTTPException(
             status_code=503,
-            detail="The AI is busy right now. Please try again in a moment."
+            detail="The AI is busy right now. Please try again in a moment.",
         )
 
-    resp_time = round(time.time() - start_t, 3)
-
-    try:
-        resp_time_ms = int(resp_time * 1000)
-        answer_preview = res.get("reply", "")[:200]
-        retrieved_chunks_json = json.dumps([
-            {
-                "id": c.get("id"),
-                "doc_name": c.get("doc_name"),
-                "section": c.get("section"),
-                "dense_score": float(c.get("score", 0.0)),
-                "rerank_score": float(c.get("rerank_score", c.get("score", 0.0)))
-            }
-            for c in chunks
-        ]) if chunks else ""
-
-        db.log_chat_interaction(
-            timestamp=datetime.now().isoformat(),
-            course=c_norm,
-            level=l_norm,
-            question=user_text or search_query,
-            answer_preview=answer_preview,
-            source=source_mode,
-            top_score=res.get("top_score", top_score),
-            retrieval_ok=retrieval_ok,
-            model_used=res.get("model_used", ""),
-            response_time_ms=resp_time_ms,
-            retrieved_chunks=retrieved_chunks_json,
-            reranked=1 if any(c.get("reranked") for c in chunks) else 0,
-            retrieval_mode=retrieval_mode
-        )
-    except Exception as log_err:
-        logger.warning("Chat log warning", error=str(log_err))
+    _log_chat_result(
+        c_norm, l_norm, user_text or search_query, res.get("reply", ""), source_mode,
+        res.get("top_score", top_score), retrieval_ok, res.get("model_used", ""),
+        start_t, chunks, retrieval_mode,
+    )
 
     cleaned_reply = clean_student_reply(res["reply"])
     if (
@@ -825,40 +913,55 @@ async def chat_endpoint(
     ):
         cleaned_reply = FALLBACK_BANNER + cleaned_reply
 
-    response_payload = {
+    response_payload: Dict[str, Any] = {
         "reply": cleaned_reply,
         "source_mode": source_mode,
-        "retrieval_degraded": retrieval_degraded
+        "retrieval_degraded": retrieval_degraded,
+        "pdf_export": wants_pdf,
+        "pdf_target": pdf_target,
     }
 
     if is_debug:
-        response_payload["debug"] = {
-            "source_mode": source_mode,
-            "retrieval_mode": retrieval_mode,
-            "retrieval_degraded": retrieval_degraded,
-            "source": source_mode,
-            "top_score": float(top_rerank_score),
-            "top_rerank_score": float(top_rerank_score),
-            "model_used": res.get("model_used", ""),
-            "candidate_count": len(candidate_chunks),
-            "reranked": bool(reranker.is_available() and len(candidate_chunks) > 0),
-            "chunks_count": len(chunks),
-            "chunks": [
-                {
-                    "id": c.get("id"),
-                    "doc_name": c.get("doc_name"),
-                    "section": c.get("section"),
-                    "subject": c.get("subject"),
-                    "dense_score": float(c.get("score", 0.0)),
-                    "rerank_score": float(c.get("rerank_score", c.get("score", 0.0))),
-                    "snippet": (c.get("content") or c.get("text") or "")[:300],
-                    "content": (c.get("content") or c.get("text") or "")
-                }
-                for c in chunks
-            ]
-        }
+        response_payload["debug"] = _build_debug_payload(
+            source_mode, retrieval_mode, retrieval_degraded, top_score,
+            res.get("model_used", ""), candidate_chunks, chunks,
+            query_mode=route_info.get("mode", "single"),
+        )
 
     return response_payload
+
+
+class ExportPdfRequest(BaseModel):
+    title: Optional[str] = "ICAI Coach Study Notes"
+    markdown: str
+    level: Optional[str] = "Inter"
+    subject: Optional[str] = ""
+
+
+@app.post("/api/export/pdf")
+async def export_pdf_endpoint(req: ExportPdfRequest):
+    """Converts Coach Markdown into a styled A4 PDF attachment using PyMuPDF Story."""
+    md = (req.markdown or "").strip()
+    if not md:
+        raise HTTPException(status_code=400, detail="Markdown content is required to generate PDF.")
+
+    title = (req.title or "ICAI Coach Study Notes").strip()
+    level = (req.level or "Inter").strip()
+    subject = (req.subject or "").strip()
+
+    pdf_bytes = await asyncio.to_thread(
+        pdf_exporter.export_markdown_to_pdf,
+        markdown=md,
+        title=title,
+        level=level,
+        subject=subject,
+    )
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", title).strip("_")[:50] or "icai_coach_notes"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{safe_stem}.pdf"'},
+    )
 
 
 class MCQGenerateRequest(BaseModel):
