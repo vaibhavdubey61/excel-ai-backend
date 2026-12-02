@@ -24,6 +24,7 @@ from rag_engine import RAGEngine, STUDY_MATERIALS_DIR
 from ai_service import (
     AIService,
     clean_student_reply,
+    _sanitize_fallback_reply,
     FALLBACK_DEMAND_MESSAGE,
     classify_query_route,
     is_pure_pdf_export_followup,
@@ -366,6 +367,38 @@ def serve_ops():
     return {"message": "Ops dashboard is loading."}
 
 
+def _reranker_fallback_chunks(
+    candidates: List[Dict[str, Any]],
+    limit: int,
+    fallback_slice: int = 0,
+) -> List[Dict[str, Any]]:
+    """
+    Converts raw retrieval candidates into passthrough-ranked chunks when reranker.rerank() fails,
+    preserving dense/FTS score as rerank_score so _resolve_source_mode never reads 0.0.
+    """
+    sorted_cands = sorted(
+        candidates,
+        key=lambda c: float(c.get("score", c.get("relevance_score", 0.0)) or 0.0),
+        reverse=True,
+    )
+    selected = [
+        c for c in sorted_cands
+        if float(c.get("score", c.get("relevance_score", 0.0)) or 0.0) >= MIN_SCORE
+    ][:limit]
+    if not selected and fallback_slice > 0:
+        selected = sorted_cands[:fallback_slice]
+
+    out: List[Dict[str, Any]] = []
+    for c in selected:
+        c_copy = dict(c)
+        base_score = float(c_copy.get("score", c_copy.get("relevance_score", 0.0)) or 0.0)
+        if c_copy.get("rerank_score") is None:
+            c_copy["rerank_score"] = base_score
+        c_copy["reranked"] = False
+        out.append(c_copy)
+    return out
+
+
 async def _retrieve_and_rerank_context(
     search_query: str,
     route_info: Dict[str, Any],
@@ -414,7 +447,7 @@ async def _retrieve_and_rerank_context(
                 namespace=ns,
                 error=repr(e),
             )
-            return [], [], False, True, {"dense_ok": False, "fts_ok": False, "retrieval_degraded": False}
+            return [], [], False, True, {"dense_ok": False, "fts_ok": False, "fts_count": 0, "retrieval_degraded": False}
 
         merged_by_key: Dict[str, Dict[str, Any]] = {}
         merged_order: List[str] = []
@@ -436,10 +469,9 @@ async def _retrieve_and_rerank_context(
                     top_k=4,
                     min_rerank_score=MIN_RERANK_SCORE,
                 )
-            except Exception:
-                sub_ranked = [c for c in sub_cands if c.get("score", 0.0) >= MIN_SCORE][:4]
-                if not sub_ranked:
-                    sub_ranked = sub_cands[:3]
+            except Exception as sub_r_err:
+                logger.warning("Sub-question reranker warning, using dense fallback", q_idx=q_idx, error=str(sub_r_err))
+                sub_ranked = _reranker_fallback_chunks(sub_cands, limit=4, fallback_slice=3)
 
             for c in sub_ranked:
                 key = str(
@@ -464,13 +496,16 @@ async def _retrieve_and_rerank_context(
         final_chunks = [merged_by_key[k] for k in merged_order]
         dense_ok = any(m.get("dense_ok", True) for m in sub_metas) if not any_error else False
         fts_ok = any(m.get("fts_ok", True) for m in sub_metas) if not any_error else False
+        fts_count = sum(int(m.get("fts_count", 0) or 0) for m in sub_metas)
+        any_sub_error = any_error or any((not m.get("dense_ok", True)) or (not m.get("fts_ok", True)) for m in sub_metas)
         retrieval_meta = {
             "dense_ok": dense_ok,
             "fts_ok": fts_ok,
+            "fts_count": fts_count,
             "retrieval_degraded": any(m.get("retrieval_degraded", False) for m in sub_metas),
             "sub_questions_count": len(sub_qs),
         }
-        if not candidate_chunks and ((not dense_ok and not fts_ok) or any_error):
+        if (not dense_ok and fts_count == 0) or (any_sub_error and not candidate_chunks):
             retrieval_ok = False
             retrieval_errored = True
         return candidate_chunks, final_chunks, retrieval_ok, retrieval_errored, retrieval_meta
@@ -501,8 +536,13 @@ async def _retrieve_and_rerank_context(
         retrieval_ok = False
         retrieval_errored = True
 
-    if not retrieval_meta.get("dense_ok", True) and not retrieval_meta.get("fts_ok", True):
+    dense_ok = retrieval_meta.get("dense_ok", True)
+    fts_ok = retrieval_meta.get("fts_ok", True)
+    fts_count = int(retrieval_meta.get("fts_count", 0) or 0)
+    any_error = (not dense_ok) or (not fts_ok) or retrieval_errored
+    if (not dense_ok and fts_count == 0) or (any_error and not candidate_chunks):
         retrieval_errored = True
+        retrieval_ok = False
 
     local_rag_fallback_enabled = os.getenv("LOCAL_RAG_FALLBACK", "false").lower() in ("true", "1", "yes")
     if not candidate_chunks and local_rag_fallback_enabled:
@@ -531,8 +571,8 @@ async def _retrieve_and_rerank_context(
                 min_rerank_score=MIN_RERANK_SCORE,
             )
         except Exception as r_err:
-            logger.warning("Reranker warning", error=str(r_err))
-            final_chunks = [c for c in candidate_chunks if c.get("score", 0.0) >= MIN_SCORE][:RERANK_TOP_K]
+            logger.warning("Reranker warning, falling back to dense candidate scores", error=str(r_err))
+            final_chunks = _reranker_fallback_chunks(candidate_chunks, limit=RERANK_TOP_K)
 
     if final_chunks:
         final_chunks = sanitize_and_merge_chunks(final_chunks)
@@ -547,7 +587,15 @@ def _resolve_source_mode(
     circuit_state: str,
 ) -> Tuple[str, str, float]:
     """Computes source_mode, retrieval_mode, and top_score consistently."""
-    top_rerank_score = max([float(c.get("rerank_score", 0.0)) for c in chunks], default=0.0)
+    top_rerank_score = max(
+        [
+            float(c["rerank_score"])
+            if c.get("rerank_score") is not None
+            else float(c.get("score", 0.0) or 0.0)
+            for c in chunks
+        ],
+        default=0.0,
+    )
     if not chunks:
         if not candidate_chunks and retrieval_errored:
             source_mode = "retrieval_error"
@@ -581,8 +629,10 @@ def _build_debug_payload(
     candidate_chunks: List[Dict[str, Any]],
     chunks: List[Dict[str, Any]],
     query_mode: str = "single",
+    namespace: Optional[str] = None,
+    pyq_namespace: Optional[str] = None,
 ) -> Dict[str, Any]:
-    return {
+    payload: Dict[str, Any] = {
         "source_mode": source_mode,
         "retrieval_mode": retrieval_mode,
         "retrieval_degraded": retrieval_degraded,
@@ -608,6 +658,11 @@ def _build_debug_payload(
             for c in chunks
         ],
     }
+    if namespace is not None:
+        payload["namespace"] = namespace
+    if pyq_namespace is not None:
+        payload["pyq_namespace"] = pyq_namespace
+    return payload
 
 
 def _log_chat_result(
@@ -1080,6 +1135,15 @@ async def chat_endpoint(
     mime_type = attachment_images[0]["mime_type"] if attachment_images else "image/jpeg"
 
     async def _run_dual_retrieval(query_str: str, ns_val: str):
+        pyq_ns_val = syllabus.pyq_namespace(c_norm, l_norm)
+        logger.info(
+            "Starting RAG retrieval",
+            course=c_norm,
+            level=l_norm,
+            namespace=ns_val,
+            pyq_namespace=pyq_ns_val,
+            query_mode=route_info.get("mode", "single"),
+        )
         primary_task = _retrieve_and_rerank_context(query_str, route_info, ns_val, l_norm)
         pyq_task = ai._retrieve_pyq_exemplars(query_str, course=c_norm, level=l_norm, cloud_store=cloud_store)
         primary_res, pyq_res = await asyncio.gather(primary_task, pyq_task, return_exceptions=True)
@@ -1094,6 +1158,7 @@ async def chat_endpoint(
             yield f"data: {json.dumps({'event': 'status', 'message': 'Searching knowledge base...'})}\n\n"
 
             ns = syllabus.namespace(c_norm, l_norm)
+            pyq_ns = syllabus.pyq_namespace(c_norm, l_norm)
             (candidate_chunks, stream_chunks, retrieval_ok, retrieval_errored, retrieval_meta), pyq_exemplars = (
                 await _run_dual_retrieval(search_query, ns)
             )
@@ -1132,6 +1197,8 @@ async def chat_endpoint(
             cleaned = clean_student_reply(
                 full_reply, allow_tips=allow_tips, allow_score_card=allow_score_card
             )
+            if source_mode == "fallback":
+                cleaned = _sanitize_fallback_reply(cleaned)
             if (
                 source_mode == "fallback"
                 and cleaned != FALLBACK_DEMAND_MESSAGE
@@ -1145,6 +1212,8 @@ async def chat_endpoint(
                     source_mode, retrieval_mode, retrieval_degraded, top_score,
                     ai.last_model_used, candidate_chunks, stream_chunks,
                     query_mode=route_info.get("mode", "single"),
+                    namespace=ns,
+                    pyq_namespace=pyq_ns,
                 )
                 yield f"data: {json.dumps({'event': 'debug', 'debug': debug_info})}\n\n"
 
@@ -1194,6 +1263,7 @@ async def chat_endpoint(
 
     # Non-streaming path (for TestClient, evaluation scripts, and admin workflows)
     ns = syllabus.namespace(c_norm, l_norm)
+    pyq_ns = syllabus.pyq_namespace(c_norm, l_norm)
     start_t = time.time()
     (candidate_chunks, chunks, retrieval_ok, retrieval_errored, retrieval_meta), pyq_exemplars = (
         await _run_dual_retrieval(search_query, ns)
@@ -1223,15 +1293,18 @@ async def chat_endpoint(
             detail="The AI is busy right now. Please try again in a moment.",
         )
 
+    cleaned_reply = clean_student_reply(
+        res["reply"], allow_tips=allow_tips, allow_score_card=allow_score_card
+    )
+    if source_mode == "fallback":
+        cleaned_reply = _sanitize_fallback_reply(cleaned_reply)
+
     _log_chat_result(
-        c_norm, l_norm, user_text or search_query, res.get("reply", ""), source_mode,
+        c_norm, l_norm, user_text or search_query, cleaned_reply, source_mode,
         res.get("top_score", top_score), retrieval_ok, res.get("model_used", ""),
         start_t, chunks, retrieval_mode,
     )
 
-    cleaned_reply = clean_student_reply(
-        res["reply"], allow_tips=allow_tips, allow_score_card=allow_score_card
-    )
     if (
         source_mode == "fallback"
         and cleaned_reply != FALLBACK_DEMAND_MESSAGE
@@ -1260,6 +1333,8 @@ async def chat_endpoint(
             source_mode, retrieval_mode, retrieval_degraded, top_score,
             res.get("model_used", ""), candidate_chunks, chunks,
             query_mode=route_info.get("mode", "single"),
+            namespace=ns,
+            pyq_namespace=pyq_ns,
         )
 
     return response_payload

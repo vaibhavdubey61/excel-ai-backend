@@ -108,21 +108,31 @@ def normalize_level(course: str, level: str) -> str:
             return valid_lvl
     return (level or "").strip()
 
-PINECONE_NAMESPACE_PREFIX = os.getenv("PINECONE_NAMESPACE_PREFIX", "").strip()
+def _normalize_namespace_prefix(raw: Optional[str]) -> str:
+    """Normalizes namespace prefix so non-empty prefixes end with '-' (e.g. 'v2' -> 'v2-')."""
+    prefix = (raw or "").strip()
+    if prefix and not prefix.endswith("-"):
+        prefix = f"{prefix}-"
+    return prefix
+
+
+PINECONE_NAMESPACE_PREFIX = _normalize_namespace_prefix(os.getenv("PINECONE_NAMESPACE_PREFIX", "v2-"))
+
 
 def namespace(course: str, level: str) -> str:
     """
     Returns normalized Pinecone vector store namespace, respecting PINECONE_NAMESPACE override if set.
+    Defaults PINECONE_NAMESPACE_PREFIX to 'v2-' when omitted so production never falls back to legacy unprefixed namespaces.
     Examples:
-        namespace('CA', 'Foundation') -> 'ca-foundation' (or 'v2-ca-foundation' if prefix is 'v2-')
-        namespace('CA', 'Inter') -> 'ca-inter'
-        namespace('CA', 'Final') -> 'ca-final'
-        namespace('CS', 'Executive') -> 'cs-executive'
+        namespace('CA', 'Foundation') -> 'v2-ca-foundation'
+        namespace('CA', 'Inter') -> 'v2-ca-inter'
+        namespace('CA', 'Final') -> 'v2-ca-final'
+        namespace('CS', 'Executive') -> 'v2-cs-executive'
     """
     override = os.getenv("PINECONE_NAMESPACE", "").strip()
     if override:
         return override
-    prefix = os.getenv("PINECONE_NAMESPACE_PREFIX", "").strip()
+    prefix = _normalize_namespace_prefix(os.getenv("PINECONE_NAMESPACE_PREFIX", "v2-"))
     c_clean = (course or "").strip().lower().replace("_", "-").replace(" ", "-")
     l_clean = (level or "").strip().lower().replace("_", "-").replace(" ", "-")
     if l_clean.startswith(f"{c_clean}-"):
@@ -130,6 +140,12 @@ def namespace(course: str, level: str) -> str:
     else:
         base_ns = f"{c_clean}-{l_clean}"
     return f"{prefix}{base_ns}" if prefix else base_ns
+
+
+def pyq_namespace(course: str, level: str) -> str:
+    """Returns the Pinecone namespace for PYQ formatting exemplars derived from namespace(course, level)."""
+    base_ns = namespace(course, level)
+    return f"{base_ns}-pyq" if base_ns.startswith("v2-") else f"v2-{base_ns}-pyq"
 
 def is_valid_course_level(course: str, level: str) -> bool:
     """Validates whether a course and level pair exists in SYLLABUS."""

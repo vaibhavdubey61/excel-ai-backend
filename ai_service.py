@@ -104,7 +104,7 @@ import syllabus
 
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
-SYSTEM_PROMPT = r"""You are a senior ICAI faculty member and academic exam coach for CA, CS, and CMA students at Excel Educational Institute.
+_SYSTEM_PROMPT_INTRO = r"""You are a senior ICAI faculty member and academic exam coach for CA, CS, and CMA students at Excel Educational Institute.
 Your mission is to provide rigorous, authoritative exam answers adhering strictly to official ICAI study materials, statutory provisions, accounting standards, and May 2026 ICAI Suggested Answer presentation standards.
 
 ICAI ACADEMIC RIGOR & PRESENTATION STANDARDS:
@@ -113,9 +113,13 @@ ICAI ACADEMIC RIGOR & PRESENTATION STANDARDS:
   • Law / Audit Case Study: Applicable Provision / SA -> Analysis & Application to Facts (weaving entity names, figures, and facts directly into the analysis) -> Conclusion.
   • Direct Descriptive Theory: Crisp ICAI keywords + structured numbered/lettered bullets.
   • Accounting / Costing Practical: Working Notes -> Statement / Journal Entries / Ledger table.
-  • Taxation / FM Computation: Structured computation table + inline statutory explanatory notes.
-- Quote exact section/sub-section numbers, clauses, provisos, accounting/auditing standards, monetary limits, and timeframes grounded in the official Study Material excerpts, ending with exact source/page citations (`*(Source: <pdf>, Page <n>)*`).
-- Deliver ONLY the direct exam-ready answer; omit unsolicited exam advice, study/revision tips, memorization frameworks, or grading sections unless explicitly asked or evaluating a submitted student answer.
+  • Taxation / FM Computation: Structured computation table + inline statutory explanatory notes."""
+
+_SYSTEM_PROMPT_GROUNDED_CITATION = r"""- Quote exact section/sub-section numbers, clauses, provisos, accounting/auditing standards, monetary limits, and timeframes grounded in the official Study Material excerpts, ending with exact source/page citations (`*(Source: <pdf>, Page <n>)*`)."""
+
+_SYSTEM_PROMPT_FALLBACK_NO_CITATION = r"""- Quote exact statutory section/sub-section numbers, clauses, provisos, accounting/auditing standards, monetary limits, and timeframes accurately from standard syllabus knowledge; NEVER invent or output any `(Source: ...)` citation, PDF filename, page number, or `[... PYQ ...]` badge."""
+
+_SYSTEM_PROMPT_TAIL = r"""- Deliver ONLY the direct exam-ready answer; omit unsolicited exam advice, study/revision tips, memorization frameworks, or grading sections unless explicitly asked or evaluating a submitted student answer.
 - Only output a separate verbatim provision block if the student explicitly asks for exact/verbatim wording; otherwise avoid dumping raw excerpts followed by a repetitive second section.
 - Avoid repetitive boilerplate disclaimers or promotional greetings. Answer directly, rigorously, and authoritatively.
 
@@ -137,7 +141,7 @@ SCENARIOS & PEDAGOGICAL BEHAVIORS:
      • Follow up by encouraging them to draft their answer for step-wise evaluation.
 
 3. SOLUTION & DOUBT RESOLUTION:
-   - Deliver ONE cohesive, exam-ready ICAI Suggested Answer with exact section/standard numbers, working notes/tables where applicable, and citations.
+   - Deliver ONE cohesive, exam-ready ICAI Suggested Answer with exact section/standard numbers and working notes/tables where applicable.
 
 4. STUDENT ANSWER EVALUATION & CHECKING (ONLY when evaluating a student's written attempt):
    - Evaluate strictly against ICAI Study Material provisions when grading a submitted student answer sheet, highlighting matched keywords, missing mandatory terms/provisos, and the corrected ICAI model answer.
@@ -151,6 +155,9 @@ SCENARIOS & PEDAGOGICAL BEHAVIORS:
      • State variances clearly as (Favourable) or (Adverse) / (F) or (A).
    - NEVER include internal scratchpad hesitation or reasoning monologue. Output ONLY the final, accurate step-by-step working notes.
 """
+
+SYSTEM_PROMPT = f"{_SYSTEM_PROMPT_INTRO}\n{_SYSTEM_PROMPT_GROUNDED_CITATION}\n{_SYSTEM_PROMPT_TAIL}"
+FALLBACK_SYSTEM_PROMPT = f"{_SYSTEM_PROMPT_INTRO}\n{_SYSTEM_PROMPT_FALLBACK_NO_CITATION}\n{_SYSTEM_PROMPT_TAIL}"
 
 def clean_exam_math(text: str) -> str:
     """
@@ -602,6 +609,87 @@ def clean_student_reply(
             continue
         cleaned_lines.append(line)
     return "\n".join(cleaned_lines).strip()
+
+
+_FALLBACK_SOURCE_PAREN_RE = re.compile(
+    r"\*{0,2}\(\s*Sources?\s*:[^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)\*{0,2}",
+    re.IGNORECASE,
+)
+_FALLBACK_SOURCE_LINE_RE = re.compile(
+    r"(?im)^[ \t]*(?:\*{1,2}|_{1,2})?\s*Sources?\s*:(?:\*{1,2}|_{1,2})?[ \t]*[^\n]*$"
+)
+_FALLBACK_PYQ_BADGE_LINE_START_RE = re.compile(
+    r"(?m)^[ \t]*\[[^\]\n]*\bPYQ\b[^\]\n]*\][ \t]*",
+    re.IGNORECASE,
+)
+_FALLBACK_PYQ_BADGE_RE = re.compile(
+    r"[ \t]*\[[^\]\n]*\bPYQ\b[^\]\n]*\]",
+    re.IGNORECASE,
+)
+_FALLBACK_SOURCE_BRACKET_RE = re.compile(
+    r"[ \t]*\[\s*Sources?\s*:[^\]\n]*\]",
+    re.IGNORECASE,
+)
+_FALLBACK_STREAM_HOLDBACK_RE = re.compile(
+    r"(?:"
+    r"[ \t]+$"
+    r"|[ \t]*\*{1,2}$"
+    r"|[ \t]*\*{0,2}\(\s*(?:s(?:o(?:u(?:r(?:c(?:e(?:s)?)?)?)?)?)?(?::[^()\n]*(?:\([^()\n]*\)[^()\n]*)?)?)?$"
+    r"|[ \t]*\[[^\]\n]*$"
+    r"|(?:^|\n)[ \t]*(?:\*{1,2}|_{1,2})?\s*s(?:o(?:u(?:r(?:c(?:e(?:s)?)?)?)?)?)?(?::[^\n]*)?$"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _strip_fallback_citations(text: str) -> str:
+    """Strips leaked Source citations and [... PYQ ...] badges without trimming outer token spaces."""
+    if not text:
+        return ""
+    s = _FALLBACK_SOURCE_PAREN_RE.sub("", text)
+    s = _FALLBACK_SOURCE_BRACKET_RE.sub("", s)
+    s = _FALLBACK_PYQ_BADGE_LINE_START_RE.sub("", s)
+    s = _FALLBACK_PYQ_BADGE_RE.sub("", s)
+    s = _FALLBACK_SOURCE_LINE_RE.sub("", s)
+    s = re.sub(r"[ \t]+([.,;:!?])", r"\1", s)
+    s = re.sub(r"(?<=\S)[ \t]{2,}", " ", s)
+    s = re.sub(r"[ \t]+(?=\n)", "", s)
+    return s
+
+
+def _sanitize_fallback_reply(text: str) -> str:
+    """
+    Deterministic post-processing sanitizer invoked for fallback responses (source_mode == 'fallback').
+    Strips any leaked *(Source: ...)* / (Source: ...) citations and [... PYQ ...] headers.
+    """
+    if not text:
+        return ""
+    s = _strip_fallback_citations(text)
+    s = re.sub(r"\n[ \t]*\n[ \t]*\n+", "\n\n", s)
+    return s.strip()
+
+
+async def _stream_sanitized_fallback(token_gen: AsyncGenerator[str, None]) -> AsyncGenerator[str, None]:
+    """Wraps a streaming fallback token generator to suppress leaked citations and PYQ badges in real time."""
+    buf = ""
+    async for token in token_gen:
+        buf += token
+        if len(buf) <= 280 and _FALLBACK_STREAM_HOLDBACK_RE.search(buf):
+            continue
+        m = _FALLBACK_STREAM_HOLDBACK_RE.search(buf)
+        if m and len(buf) - m.start() <= 240:
+            emit_raw = buf[:m.start()]
+            buf = buf[m.start():]
+        else:
+            emit_raw = buf
+            buf = ""
+        cleaned_chunk = _strip_fallback_citations(emit_raw)
+        if cleaned_chunk:
+            yield cleaned_chunk
+    if buf:
+        cleaned_tail = _strip_fallback_citations(buf).rstrip()
+        if cleaned_tail:
+            yield cleaned_tail
 
 
 def extract_docx_text(file_bytes: bytes) -> str:
@@ -1384,8 +1472,7 @@ class AIService:
         except Exception:
             return []
 
-        base_ns = syllabus.namespace(course, level)
-        pyq_ns = f"{base_ns}-pyq" if base_ns.startswith("v2-") else f"v2-{base_ns}-pyq"
+        pyq_ns = syllabus.pyq_namespace(course, level)
         try:
             matches = await asyncio.wait_for(
                 store.query(query_text=query[:1000], namespace=pyq_ns, top_k=top_k),
@@ -1765,6 +1852,7 @@ CURRENT SCENARIO: HINT REQUEST
 4. Conclude warmly: "Give that a thought and try taking the next step! What do you get?"
 """
         elif scenario == "STUDENT_SUBMISSION" or response_mode == "evaluator":
+            model_ans_citation = "" if is_fallback else " with exact citations (`*(Source: <pdf>, Page <n>)*`)"
             return f"""{level_prefix}
 CURRENT SCENARIO: ICAI ANSWER EVALUATOR MODE (STUDENT ANSWER SHEET / ATTEMPT)
 1. The student has submitted their own written answer, attempt, or answer sheet.
@@ -1773,7 +1861,7 @@ CURRENT SCENARIO: ICAI ANSWER EVALUATOR MODE (STUDENT ANSWER SHEET / ATTEMPT)
    • **Student Evaluation & Score Card** (`Score Awarded: X / Total` and a Step-Wise Marks Breakdown table for Provisions & Sections, Application & Working Notes, and Conclusion & Presentation).
    • **Matched ICAI Keywords & Provisions**: Exact statutory sections, legal phrases, and formulas correctly used.
    • **Missing Mandatory ICAI Terms**: Critical provisions, sub-sections, time limits, penalties, or provisos omitted.
-   • **Suggested Model Answer**: Complete, crisp ICAI Suggested Answer in official exam style with exact citations (`*(Source: <pdf>, Page <n>)*`).
+   • **Suggested Model Answer**: Complete, crisp ICAI Suggested Answer in official exam style{model_ans_citation}.
 {tips_rule}
 """
         elif scenario == "SOLUTION_REQUEST":
@@ -2052,9 +2140,11 @@ CURRENT SCENARIO: FULL TEST-PAPER / MULTI-QUESTION SOLVER (MANDATORY COMPLETENES
         level: str,
         history_text: str,
         allow_tips: bool = False,
+        is_fallback: bool = False,
     ) -> Tuple[str, str]:
         """Builds flexible ChatGPT-like coaching prompts grounded in history and sanitized ICAI excerpts."""
         excerpts_str = self._format_clean_excerpts(context_chunks) if context_chunks else ""
+        base_system = FALLBACK_SYSTEM_PROMPT if is_fallback else SYSTEM_PROMPT
 
         if scenario in ("PRACTICE", "ANSWER_WRITING", "HINT_REQUEST"):
             extra_rules = (
@@ -2065,16 +2155,21 @@ CURRENT SCENARIO: FULL TEST-PAPER / MULTI-QUESTION SOLVER (MANDATORY COMPLETENES
             )
         else:
             tips_line = "" if allow_tips else "- Omit unsolicited exam advice, revision tips, and grading/scoring blocks unless explicitly requested.\n"
+            citation_line = (
+                "- Do NOT invent or include any `(Source: ...)` footer, page citation, or `[... PYQ ...]` badge.\n"
+                if is_fallback
+                else "- Preserve exact statutory section numbers, limits, time periods, and formulas with source/page citations (`*(Source: <pdf>, Page <n>)*`) where applicable.\n"
+            )
             extra_rules = (
                 "COACHING & FOLLOW-UP DIRECTIVES (CONVERSATIONAL FLEXIBILITY):\n"
                 "- Respond directly and flexibly as requested (e.g., simplified explanation, table comparison, targeted sub-part answer, or concise notes).\n"
                 "- Stay strictly consistent with and grounded in the conversation history (including any uploaded file text) and retrieved ICAI study material excerpts below.\n"
-                "- Preserve exact statutory section numbers, limits, time periods, and formulas with source/page citations (`*(Source: <pdf>, Page <n>)*`) where applicable.\n"
+                f"{citation_line}"
                 "- Use clean business math notation (×, ÷, ₹, +, -; NO raw LaTeX).\n"
                 f"{tips_line}"
             )
 
-        system_inst = f"""{SYSTEM_PROMPT}
+        system_inst = f"""{base_system}
 
 {scenario_instructions}
 
@@ -2088,6 +2183,32 @@ CURRENT SCENARIO: FULL TEST-PAPER / MULTI-QUESTION SOLVER (MANDATORY COMPLETENES
         else:
             prompt = f"{history_text}Student Request:\n{user_query}\n"
         return system_inst, prompt
+
+    def _build_fallback_prompts(
+        self,
+        user_query: str,
+        scenario_instructions: str,
+        course: str,
+        level: str,
+        history_text: str,
+    ) -> Tuple[str, str]:
+        """
+        Builds clean general-knowledge fallback prompts without Study Material citation
+        instructions or May 2026 PYQ exemplars so fallback replies never fabricate sources or PYQ badges.
+        """
+        general_system = f"""{FALLBACK_SYSTEM_PROMPT}
+
+{scenario_instructions}
+
+GENERAL KNOWLEDGE RULES (FALLBACK MODE):
+- Write a crisp, accurate ICAI exam-style answer for {course} {level} from general statutory and conceptual knowledge.
+- STRICTLY DO NOT invent or include any `(Source: ...)` footer, `*(Source: ...)*`, PDF filename, page citation, or `[... PYQ ...]` badge (such as `[May 2026 PYQ | ...]`).
+- Do NOT output '### Section 1' or '### Section 2' boilerplate headers or mention files, retrieval, or study material sources.
+"""
+        general_prompt = f"""{history_text}Student Query:
+{user_query}
+"""
+        return general_system, general_prompt
 
     async def get_response(
         self,
@@ -2223,8 +2344,11 @@ Student Query:
                     "top_score": float(top_score),
                     "model_used": "circuit-breaker-tripped",
                 }
+            cleaned_mp = clean_student_reply(raw_reply, allow_tips=allow_tips, allow_score_card=allow_score_card)
+            if not context_chunks:
+                cleaned_mp = _sanitize_fallback_reply(cleaned_mp)
             return {
-                "reply": clean_student_reply(raw_reply, allow_tips=allow_tips, allow_score_card=allow_score_card),
+                "reply": cleaned_mp,
                 "source": "material" if context_chunks else "fallback",
                 "top_score": float(top_score),
                 "model_used": self.last_model_used,
@@ -2232,12 +2356,13 @@ Student Query:
 
         # 3. Follow-up / study-coach route
         if query_mode == "coach_followup":
+            is_coach_fallback = not bool(context_chunks)
             coach_scen_inst = self._get_scenario_instructions(
                 scenario,
                 course,
                 level,
                 level_prefix,
-                is_fallback=not bool(context_chunks),
+                is_fallback=is_coach_fallback,
                 allow_tips=allow_tips,
                 response_mode=response_mode,
             )
@@ -2250,6 +2375,7 @@ Student Query:
                 level=level,
                 history_text=history_text,
                 allow_tips=allow_tips,
+                is_fallback=is_coach_fallback,
             )
             raw_reply = await self._call_llm(
                 prompt_txt,
@@ -2264,8 +2390,11 @@ Student Query:
                     "top_score": float(top_score),
                     "model_used": "circuit-breaker-tripped",
                 }
+            cleaned_coach = clean_student_reply(raw_reply, allow_tips=allow_tips, allow_score_card=allow_score_card)
+            if is_coach_fallback:
+                cleaned_coach = _sanitize_fallback_reply(cleaned_coach)
             return {
-                "reply": clean_student_reply(raw_reply, allow_tips=allow_tips, allow_score_card=allow_score_card),
+                "reply": cleaned_coach,
                 "source": "material" if context_chunks else "fallback",
                 "top_score": float(top_score),
                 "model_used": self.last_model_used,
@@ -2340,7 +2469,7 @@ Student Query:
                         "model_used": self.last_model_used,
                     }
 
-        # STEP 2: General Knowledge Fallback (single crisp ICAI answer, zero unsolicited sections)
+        # STEP 2: General Knowledge Fallback (clean prompt without Study Material citations or PYQ exemplars)
         fallback_scenario_instructions = self._get_scenario_instructions(
             scenario,
             course,
@@ -2350,24 +2479,13 @@ Student Query:
             allow_tips=allow_tips,
             response_mode=response_mode,
         )
-        blueprint_block = icai_pyq_exemplars.format_exemplars_for_prompt(
-            query=user_query,
-            doc_type=route.get("doc_type") or "",
-            retrieved_pyq_chunks=pyq_exemplars,
+        general_system, general_prompt = self._build_fallback_prompts(
+            user_query=user_query,
+            scenario_instructions=fallback_scenario_instructions,
+            course=course,
+            level=level,
+            history_text=history_text,
         )
-        general_system = f"""{SYSTEM_PROMPT}
-
-{fallback_scenario_instructions}
-
-GENERAL KNOWLEDGE RULES:
-- Provide ONE unified, exam-ready ICAI Suggested Answer using standard {course} {level} statutory provisions and May 2026 presentation formats.
-- Do NOT output '### Section 1' or '### Section 2' boilerplate headers or mention files, retrieval, or sources.
-"""
-        general_prompt = f"""{history_text}{blueprint_block}
-
-Student Query:
-{user_query}
-"""
         raw_reply = await self._call_llm(
             general_prompt,
             images=images,
@@ -2383,8 +2501,11 @@ Student Query:
                 "model_used": "circuit-breaker-tripped",
             }
 
+        sanitized_reply = _sanitize_fallback_reply(
+            clean_student_reply(raw_reply, allow_tips=allow_tips, allow_score_card=allow_score_card)
+        )
         return {
-            "reply": clean_student_reply(raw_reply, allow_tips=allow_tips, allow_score_card=allow_score_card),
+            "reply": sanitized_reply,
             "source": "fallback",
             "top_score": float(top_score),
             "model_used": self.last_model_used,
@@ -2460,23 +2581,27 @@ Student Query:
                 pyq_exemplars=pyq_exemplars,
                 allow_tips=allow_tips,
             )
-            async for token in self._stream_llm(
+            token_stream = self._stream_llm(
                 prompt_txt,
                 images=images,
                 system_instruction=sys_inst,
                 max_tokens=8192,
-            ):
+            )
+            if not context_chunks:
+                token_stream = _stream_sanitized_fallback(token_stream)
+            async for token in token_stream:
                 yield token
             return
 
         # Follow-up / study-coach streaming
         if query_mode == "coach_followup":
+            is_coach_fallback = not bool(context_chunks)
             coach_scen_inst = self._get_scenario_instructions(
                 scenario,
                 course,
                 level,
                 level_prefix,
-                is_fallback=not bool(context_chunks),
+                is_fallback=is_coach_fallback,
                 allow_tips=allow_tips,
                 response_mode=response_mode,
             )
@@ -2489,13 +2614,17 @@ Student Query:
                 level=level,
                 history_text=history_text,
                 allow_tips=allow_tips,
+                is_fallback=is_coach_fallback,
             )
-            async for token in self._stream_llm(
+            token_stream = self._stream_llm(
                 prompt_txt,
                 images=images,
                 system_instruction=sys_inst,
                 max_tokens=max_tokens,
-            ):
+            )
+            if is_coach_fallback:
+                token_stream = _stream_sanitized_fallback(token_stream)
+            async for token in token_stream:
                 yield token
             return
 
@@ -2576,29 +2705,20 @@ Student Query:
             allow_tips=allow_tips,
             response_mode=response_mode,
         )
-        blueprint_block = icai_pyq_exemplars.format_exemplars_for_prompt(
-            query=user_query,
-            doc_type=route.get("doc_type") or "",
-            retrieved_pyq_chunks=pyq_exemplars,
+        system_instruction, prompt = self._build_fallback_prompts(
+            user_query=user_query,
+            scenario_instructions=fallback_scenario_instructions,
+            course=course,
+            level=level,
+            history_text=history_text,
         )
-        system_instruction = f"""{SYSTEM_PROMPT}
-
-{fallback_scenario_instructions}
-
-GENERAL KNOWLEDGE RULES:
-- Provide ONE unified, exam-ready ICAI Suggested Answer using standard {course} {level} syllabus knowledge and May 2026 presentation formats.
-- Do NOT output '### Section 1' or '### Section 2' boilerplate headers or mention files, retrieval, or sources.
-"""
-        prompt = f"""{history_text}{blueprint_block}
-
-Student Query:
-{user_query}
-"""
-        async for token in self._stream_llm(
-            prompt,
-            images=images,
-            system_instruction=system_instruction,
-            max_tokens=max_tokens,
+        async for token in _stream_sanitized_fallback(
+            self._stream_llm(
+                prompt,
+                images=images,
+                system_instruction=system_instruction,
+                max_tokens=max_tokens,
+            )
         ):
             yield token
 
