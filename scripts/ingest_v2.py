@@ -70,7 +70,7 @@ PARSER_SETTINGS_HASH = hashlib.sha256(
     json.dumps(PARSER_SETTINGS, sort_keys=True).encode()
 ).hexdigest()[:16]
 
-BATCH_SIZE = 25
+BATCH_SIZE = int(os.getenv("EMBED_BATCH_SIZE", "25"))
 HTTP_TIMEOUT_S = 30.0
 MAX_RETRIES = 4
 INTER_BATCH_DELAY_S = 1.2
@@ -619,7 +619,7 @@ class LiveIngestionClient:
 
             all_embeddings.extend(batch_embs)
             if b_idx < total_batches - 1:
-                time.sleep(INTER_BATCH_DELAY_S)
+                time.sleep(float(os.getenv("EMBED_BATCH_DELAY", str(INTER_BATCH_DELAY_S))))
 
         return all_embeddings
 
