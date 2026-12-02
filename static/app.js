@@ -199,9 +199,6 @@ function startNewChat() {
 
     // Close sidebar on mobile
     toggleSidebar(false);
-    if ('speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-    }
 }
 
 function switchSession(id) {
@@ -209,9 +206,6 @@ function switchSession(id) {
     renderHistory();
     renderActiveSessionMessages();
     toggleSidebar(false);
-    if ('speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
-    }
 }
 
 function deleteSession(event, id) {
@@ -444,27 +438,24 @@ async function sendMessage() {
     autoResize(input);
     clearAttachment();
 
-    // 2. Render Loading State (Confined Box Style)
+    // 2. Render Loading State (Seamless ChatGPT-style layout)
     const loadingId = "loader-" + Date.now();
     const loadingDiv = document.createElement("div");
     loadingDiv.id = loadingId;
     loadingDiv.className = "w-full";
     loadingDiv.innerHTML = `
-        <div class="assistant-card w-full bg-[#262626] border border-[#383838] rounded-2xl p-5 md:p-6 shadow-sm space-y-4">
-            <div class="flex items-center justify-between pb-3 border-b border-[#333333]">
-                <div class="flex items-center gap-2.5">
-                    <div class="w-6 h-6 rounded-lg bg-[#303030] border border-[#444444] flex items-center justify-center text-amber-400 shadow-sm flex-shrink-0">
-                        <i data-lucide="sparkles" class="w-3.5 h-3.5 animate-spin"></i>
-                    </div>
-                    <span class="text-xs font-semibold text-neutral-200 tracking-tight">Excel AI</span>
+        <div class="assistant-card w-full py-1 space-y-2.5">
+            <div class="flex items-center gap-2">
+                <div class="w-5 h-5 rounded-md bg-amber-500/15 flex items-center justify-center text-amber-400 flex-shrink-0">
+                    <i data-lucide="sparkles" class="w-3 h-3 animate-spin"></i>
                 </div>
-                <span class="text-[11px] text-neutral-400">Thinking...</span>
+                <span class="text-xs font-semibold text-neutral-300 tracking-tight">Excel AI</span>
             </div>
             <div class="flex items-center gap-2 text-xs text-neutral-400 py-1">
                 <span class="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
                 <span class="w-2 h-2 rounded-full bg-amber-400 animate-pulse" style="animation-delay: 0.2s"></span>
                 <span class="w-2 h-2 rounded-full bg-amber-400 animate-pulse" style="animation-delay: 0.4s"></span>
-                <span class="ml-1.5 text-neutral-300 font-medium">Formulating clear response...</span>
+                <span class="ml-1.5 text-neutral-300 font-medium status-text">Formulating clear response...</span>
             </div>
         </div>
     `;
@@ -505,7 +496,7 @@ async function sendMessage() {
 
         if (contentType.includes("text/event-stream") && resp.body) {
             const loader = document.getElementById(loadingId);
-            const statusTextEl = loader ? loader.querySelector("span") : null;
+            const statusTextEl = loader ? loader.querySelector(".status-text") : null;
 
             const reader = resp.body.getReader();
             const decoder = new TextDecoder();
@@ -719,7 +710,6 @@ function updateAssistantBubble(aiDiv, markdownText, finalize = false) {
         bodyEl.innerHTML = renderedHtml;
     }
     if (finalize) {
-        aiDiv.querySelectorAll("[data-text]").forEach(el => el.setAttribute("data-text", cleanedText));
         aiDiv.querySelectorAll("[data-content]").forEach(el => el.setAttribute("data-content", cleanedText));
         if (window.renderMathInElement) {
             try {
@@ -746,28 +736,13 @@ function appendAssistantBubble(markdownText, scroll) {
     aiDiv.dataset.markdown = cleanedText;
 
     aiDiv.innerHTML = `
-        <div class="assistant-card w-full bg-[#262626] border border-[#383838] hover:border-[#484848] rounded-2xl p-5 md:p-6 shadow-sm space-y-4 transition-colors duration-200">
-            <!-- Box Header -->
-            <div class="flex items-center justify-between pb-3 border-b border-[#333333] gap-2 flex-wrap">
-                <div class="flex items-center gap-2.5">
-                    <div class="w-6 h-6 rounded-lg bg-[#303030] border border-[#444444] flex items-center justify-center text-amber-400 shadow-sm flex-shrink-0">
-                        <i data-lucide="sparkles" class="w-3.5 h-3.5"></i>
-                    </div>
-                    <span class="text-xs font-semibold text-neutral-200 tracking-tight">Excel AI</span>
+        <div class="assistant-card w-full py-1 space-y-2.5">
+            <!-- Compact Label -->
+            <div class="flex items-center gap-2">
+                <div class="w-5 h-5 rounded-md bg-amber-500/15 flex items-center justify-center text-amber-400 flex-shrink-0">
+                    <i data-lucide="sparkles" class="w-3 h-3"></i>
                 </div>
-                <div class="flex items-center gap-1">
-                    <button onclick="readAloud(this)" data-text="${escapeQuotes(cleanedText)}" title="Read Aloud" class="p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-[#323232] transition">
-                        <i data-lucide="volume-2" class="w-3.5 h-3.5"></i>
-                    </button>
-                    <button onclick="downloadMessagePdf(this)" data-content="${escapeQuotes(cleanedText)}" title="Download PDF" class="download-pdf-btn px-2.5 py-1 rounded-lg text-neutral-300 hover:text-amber-300 hover:bg-[#323232] transition flex items-center gap-1.5 text-xs font-medium">
-                        <i data-lucide="file-down" class="w-3.5 h-3.5 text-amber-400"></i>
-                        <span>Download PDF</span>
-                    </button>
-                    <button onclick="copyToClipboard(this)" data-content="${escapeQuotes(cleanedText)}" title="Copy Answer" class="px-2.5 py-1 rounded-lg text-neutral-400 hover:text-white hover:bg-[#323232] transition flex items-center gap-1.5 text-xs font-medium">
-                        <i data-lucide="copy" class="w-3.5 h-3.5"></i>
-                        <span>Copy</span>
-                    </button>
-                </div>
+                <span class="text-xs font-semibold text-neutral-300 tracking-tight">Excel AI</span>
             </div>
 
             <!-- Content Area -->
@@ -775,19 +750,16 @@ function appendAssistantBubble(markdownText, scroll) {
                 ${renderedHtml}
             </div>
 
-            <!-- Box Bottom Actions -->
-            <div class="flex items-center justify-between pt-3 border-t border-[#333333] text-xs text-neutral-400 gap-2 flex-wrap">
-                <span class="text-[11px] text-neutral-400">Excel AI Response</span>
-                <div class="flex items-center gap-3">
-                    <button onclick="downloadMessagePdf(this)" data-content="${escapeQuotes(cleanedText)}" class="download-pdf-btn hover:text-amber-300 transition flex items-center gap-1.5 text-[11px] font-medium text-neutral-300">
-                        <i data-lucide="file-down" class="w-3 h-3 text-amber-400"></i>
-                        <span>Download PDF</span>
-                    </button>
-                    <button onclick="copyToClipboard(this)" data-content="${escapeQuotes(cleanedText)}" class="hover:text-white transition flex items-center gap-1.5 text-[11px] font-medium text-neutral-400 hover:text-neutral-200">
-                        <i data-lucide="copy" class="w-3 h-3"></i>
-                        <span>Copy response</span>
-                    </button>
-                </div>
+            <!-- Lightweight Bottom Actions (Left-Aligned) -->
+            <div class="flex items-center gap-2 pt-1 text-xs text-neutral-400">
+                <button onclick="downloadMessagePdf(this)" data-content="${escapeQuotes(cleanedText)}" title="Download PDF" class="download-pdf-btn px-2 py-1 rounded-lg text-neutral-400 hover:text-amber-300 hover:bg-[#2a2a2a] transition flex items-center gap-1.5 text-[11px] font-medium">
+                    <i data-lucide="file-down" class="w-3.5 h-3.5 text-amber-400"></i>
+                    <span>Download PDF</span>
+                </button>
+                <button onclick="copyToClipboard(this)" data-content="${escapeQuotes(cleanedText)}" title="Copy" class="px-2 py-1 rounded-lg text-neutral-400 hover:text-white hover:bg-[#2a2a2a] transition flex items-center gap-1.5 text-[11px] font-medium">
+                    <i data-lucide="copy" class="w-3.5 h-3.5"></i>
+                    <span>Copy</span>
+                </button>
             </div>
         </div>
     `;
@@ -904,26 +876,15 @@ function scrollChatToBottom() {
 
 // Copy to clipboard
 function copyToClipboard(btn) {
-    const content = btn.getAttribute("data-content");
+    const bubble = btn.closest(".assistant-message-bubble");
+    const content = (bubble && bubble.dataset && bubble.dataset.markdown) || btn.getAttribute("data-content");
     if (!content) return;
     navigator.clipboard.writeText(content).then(() => {
         const span = btn.querySelector("span");
         const originalText = span.innerText;
-        span.innerText = "Copied!";
+        span.innerText = "Copied";
         setTimeout(() => { span.innerText = originalText; }, 1500);
     });
-}
-
-// Text-to-Speech
-function readAloud(btn) {
-    const text = btn.getAttribute("data-text");
-    if (!text || !('speechSynthesis' in window)) return;
-
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text.substring(0, 700));
-    utterance.rate = 1.0;
-    utterance.lang = "en-IN";
-    window.speechSynthesis.speak(utterance);
 }
 
 // Helpers
