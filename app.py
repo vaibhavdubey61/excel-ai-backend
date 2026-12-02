@@ -27,6 +27,9 @@ from ai_service import (
     FALLBACK_DEMAND_MESSAGE,
     classify_query_route,
     is_pure_pdf_export_followup,
+    is_bare_command,
+    extract_user_intent_flags,
+    sanitize_and_merge_chunks,
 )
 from cloud_vector_store import CloudVectorStore, PINECONE_INDEX_HOST
 from ingest_materials import detect_subject
@@ -225,7 +228,109 @@ def verify_admin(request: Request):
 cloud_store = CloudVectorStore(gemini_api_key=GEMINI_KEY, pinecone_api_key=PINECONE_KEY, index_host=PINECONE_HOST)
 local_rag = RAGEngine(storage_dir=STUDY_MATERIALS_DIR)
 reranker = get_reranker()
-ai = AIService(api_key=GEMINI_KEY)
+ai = AIService(api_key=GEMINI_KEY, cloud_store=cloud_store)
+
+# Bounded per-session attachment memory so follow-ups ('solve', 'explain part b', 'only Q2') retain extracted_text
+SESSION_ATTACHMENTS: Dict[str, List[Dict[str, Any]]] = {}
+_MAX_ATTACHMENT_SESSIONS = 500
+
+
+def _record_session_attachment(
+    session_key: Optional[str],
+    filename: str,
+    doc_type: str,
+    extracted_text: str,
+    questions: Optional[List[str]] = None,
+) -> None:
+    if not session_key or not extracted_text:
+        return
+    if session_key not in SESSION_ATTACHMENTS and len(SESSION_ATTACHMENTS) >= _MAX_ATTACHMENT_SESSIONS:
+        oldest_key = next(iter(SESSION_ATTACHMENTS))
+        SESSION_ATTACHMENTS.pop(oldest_key, None)
+    records = SESSION_ATTACHMENTS.setdefault(session_key, [])
+    records.append({
+        "filename": filename,
+        "doc_type": doc_type,
+        "extracted_text": extracted_text,
+        "questions": list(questions or []),
+    })
+    if len(records) > 5:
+        del records[:-5]
+
+
+def _get_latest_session_attachment(
+    session_key: Optional[str],
+    parsed_history: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    # 1. Check explicit extracted_text embedded in client history turns (newest first)
+    for item in reversed(parsed_history):
+        ext = (item.get("extracted_text") or item.get("attachment_text") or "").strip()
+        if ext:
+            return {
+                "filename": item.get("filename") or item.get("attachment_name") or "",
+                "doc_type": item.get("doc_type") or "",
+                "extracted_text": ext,
+                "questions": item.get("questions") or [],
+            }
+    # 2. Fall back to server-side session attachment store when session_id was supplied
+    if session_key and session_key in SESSION_ATTACHMENTS and SESSION_ATTACHMENTS[session_key]:
+        return SESSION_ATTACHMENTS[session_key][-1]
+    return None
+
+
+def _select_targeted_question_text(
+    questions: List[str],
+    extracted_text: str,
+    target_ref: str,
+) -> str:
+    if not target_ref or not questions:
+        return extracted_text
+    t_norm = re.sub(r"[^a-z0-9]", "", target_ref.lower())
+    num_m = re.match(r"(\d+)", t_norm)
+    q_num = num_m.group(1) if num_m else ""
+    for q in questions:
+        q_low = q.lower()
+        if q_num and re.search(rf"\b(?:q(?:uestion)?\.?\s*{q_num}|{q_num}[.)])\b", q_low):
+            return q
+        if len(t_norm) == 1 and re.search(rf"\({t_norm}\)|^{t_norm}[.)]", q_low):
+            return q
+    return extracted_text
+
+
+def _resolve_substantive_history_anchor(
+    parsed_history: List[Dict[str, Any]],
+    latest_attachment: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, str]:
+    """
+    Finds the latest substantive question or uploaded attachment in conversation history.
+    Returns (anchor_text, anchor_doc_type).
+    """
+    if latest_attachment and latest_attachment.get("extracted_text"):
+        return latest_attachment["extracted_text"].strip(), (latest_attachment.get("doc_type") or "")
+
+    user_turns = [
+        item
+        for item in parsed_history
+        if item.get("role") in ("user", "student")
+    ]
+    for item in reversed(user_turns[-6:]):
+        past_text = (item.get("text") or item.get("content") or "").strip()
+        if not past_text:
+            continue
+        if is_bare_command(past_text) or is_referential_followup(past_text) or is_pure_pdf_export_followup(past_text):
+            continue
+        is_g, _ = is_pure_greeting(past_text)
+        if not is_g and len(past_text.split()) >= 3:
+            return past_text, (item.get("doc_type") or "")
+
+    # Also check if Coach posted a practice/case question on the previous turn
+    for item in reversed(parsed_history[-4:]):
+        if item.get("role") in ("assistant", "coach", "bot"):
+            body = (item.get("text") or item.get("content") or "").strip()
+            if body and len(body.split()) >= 8:
+                return body[:1500], ""
+
+    return "", ""
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 os.makedirs(STATIC_DIR, exist_ok=True)
@@ -429,6 +534,9 @@ async def _retrieve_and_rerank_context(
             logger.warning("Reranker warning", error=str(r_err))
             final_chunks = [c for c in candidate_chunks if c.get("score", 0.0) >= MIN_SCORE][:RERANK_TOP_K]
 
+    if final_chunks:
+        final_chunks = sanitize_and_merge_chunks(final_chunks)
+
     return candidate_chunks, final_chunks, retrieval_ok, retrieval_errored, retrieval_meta
 
 
@@ -545,6 +653,64 @@ def _log_chat_result(
     except Exception as log_err:
         logger.warning("Chat log warning", error=str(log_err))
 
+def _direct_shortcircuit_response(
+    reply_text: str,
+    source_mode: str,
+    is_streaming: bool,
+    extracted_text: str = "",
+    doc_type: str = "",
+):
+    """Returns a fast JSON or SSE response without RAG search or fallback banners."""
+    if is_streaming:
+        async def _stream():
+            yield f"data: {json.dumps({'event': 'status', 'message': 'Ready'})}\n\n"
+            yield f"data: {json.dumps({'token': reply_text})}\n\n"
+            done_payload: Dict[str, Any] = {
+                "event": "done",
+                "reply": reply_text,
+                "source_mode": source_mode,
+                "retrieval_degraded": False,
+                "pdf_export": False,
+                "pdf_target": "current",
+            }
+            meta_payload: Dict[str, Any] = {
+                "event": "meta",
+                "source_mode": source_mode,
+                "retrieval_mode": source_mode,
+                "top_score": 1.0,
+                "retrieval_degraded": False,
+            }
+            if extracted_text:
+                done_payload["extracted_text"] = extracted_text
+                meta_payload["extracted_text"] = extracted_text
+            if doc_type:
+                done_payload["doc_type"] = doc_type
+                meta_payload["doc_type"] = doc_type
+            yield f"data: {json.dumps(done_payload)}\n\n"
+            yield f"data: {json.dumps(meta_payload)}\n\n"
+
+        return StreamingResponse(
+            _stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    out: Dict[str, Any] = {
+        "reply": reply_text,
+        "source_mode": source_mode,
+        "retrieval_degraded": False,
+    }
+    if extracted_text:
+        out["extracted_text"] = extracted_text
+    if doc_type:
+        out["doc_type"] = doc_type
+    return out
+
+
 @app.post("/api/chat")
 async def chat_endpoint(
     request: Request,
@@ -557,9 +723,39 @@ async def chat_endpoint(
     stream: Optional[str] = Form(None),
     debug: Optional[str] = Form(None)
 ):
-    """Unified endpoint: queries Pinecone Cloud Vector DB with Cross-Encoder reranking, supporting real-time SSE streaming and debug observability."""
+    """Unified endpoint: Read-Before-RAG attachment pipeline, holistic query router, hybrid search + reranking, SSE streaming & JSON."""
     # Distributed Redis Rate Limiting (30 requests/minute per client IP or API key, fail-open)
     await rate_limiter.check(request, limit=30, window_seconds=60)
+
+    # Support optional application/json payload in addition to multipart/form-data
+    content_type_hdr = request.headers.get("content-type", "").lower()
+    json_body: Dict[str, Any] = {}
+    if "application/json" in content_type_hdr:
+        try:
+            raw_j = await request.json()
+            if isinstance(raw_j, dict):
+                json_body = raw_j
+        except Exception:
+            json_body = {}
+
+    if json_body:
+        if "message" in json_body and json_body["message"] is not None:
+            message = str(json_body["message"])
+        if "course" in json_body and json_body["course"] is not None:
+            course = str(json_body["course"])
+        if "level" in json_body and json_body["level"] is not None:
+            level = str(json_body["level"])
+        if "session_id" in json_body and json_body["session_id"] is not None:
+            session_id = str(json_body["session_id"])
+        if "stream" in json_body and json_body["stream"] is not None:
+            s_val = json_body["stream"]
+            stream = "true" if s_val is True else ("false" if s_val is False else str(s_val))
+        if "debug" in json_body and json_body["debug"] is not None:
+            d_val = json_body["debug"]
+            debug = "true" if d_val is True else ("false" if d_val is False else str(d_val))
+        if "history" in json_body and json_body["history"] is not None:
+            h_val = json_body["history"]
+            history = json.dumps(h_val) if isinstance(h_val, list) else str(h_val)
 
     # Validate course and level against syllabus
     c_norm = syllabus.normalize_course(course or "CA")
@@ -567,14 +763,14 @@ async def chat_endpoint(
     if not syllabus.is_valid_course_level(c_norm, l_norm):
         raise HTTPException(status_code=400, detail=f"Invalid course/level: {course} {level}")
 
-    # Check debug flag from Form or Query params
+    # Check debug flag from Form/JSON or Query params
     is_debug = (
         (debug or "").strip().lower() in ("true", "1", "yes")
         or request.query_params.get("debug", "").strip().lower() in ("true", "1", "yes")
     )
 
     # Parse conversation history (last 6 turns)
-    parsed_history: List[Dict[str, str]] = []
+    parsed_history: List[Dict[str, Any]] = []
     if history:
         try:
             parsed_history = json.loads(history)
@@ -585,8 +781,6 @@ async def chat_endpoint(
     parsed_history = parsed_history[-6:]
 
     user_text = (message or "").strip()
-    image_b64 = ""
-    mime_type = "image/jpeg"
 
     # Fast input guardrails check against prompt injection (<10ms)
     is_safe, matched_pattern = check_input_guardrails(user_text)
@@ -598,16 +792,33 @@ async def chat_endpoint(
         )
         return {"reply": SAFE_CANNED_RESPONSE}
 
-    # Safely handle optional file without AttributeError
+    # Safely read optional uploaded file (multipart UploadFile or JSON base64 attachment)
+    attachment_bytes = b""
+    attachment_filename = ""
+    attachment_mime = ""
     if file is not None and getattr(file, "filename", None):
         try:
-            content_bytes = await file.read()
-            mime_type = file.content_type or "image/jpeg"
-            image_b64 = base64.b64encode(content_bytes).decode("utf-8")
+            attachment_bytes = await file.read()
+            attachment_filename = file.filename or "upload"
+            attachment_mime = file.content_type or ""
         except Exception as e:
             logger.error("File reading error", error=str(e))
+    elif json_body and (json_body.get("file_base64") or json_body.get("image_base64")):
+        try:
+            b64_raw = str(json_body.get("file_base64") or json_body.get("image_base64") or "")
+            if "," in b64_raw and b64_raw.startswith("data:"):
+                hdr, b64_raw = b64_raw.split(",", 1)
+                if ";" in hdr:
+                    attachment_mime = hdr[5:].split(";", 1)[0]
+            attachment_bytes = base64.b64decode(b64_raw)
+            attachment_filename = str(json_body.get("filename") or "upload.png")
+            attachment_mime = str(json_body.get("mime_type") or attachment_mime or "image/png")
+        except Exception as e:
+            logger.error("JSON base64 attachment decoding error", error=str(e))
 
-    if not user_text and not image_b64:
+    has_attachment = bool(attachment_bytes)
+
+    if not user_text and not has_attachment:
         raise HTTPException(status_code=400, detail="Please provide a message or upload an image/document.")
 
     # Determine whether client requested SSE streaming early
@@ -628,22 +839,8 @@ async def chat_endpoint(
 
     # 0. Fast greetings & conversational short-circuit (bypasses Pinecone/FTS/FlashRank)
     is_greeting, greeting_reply = is_pure_greeting(user_text)
-    if is_greeting and not image_b64:
-        if is_streaming:
-            async def greeting_stream():
-                yield f"data: {json.dumps({'event': 'status', 'message': 'Ready'})}\n\n"
-                yield f"data: {json.dumps({'token': greeting_reply})}\n\n"
-                yield f"data: {json.dumps({'event': 'meta', 'source_mode': 'greeting', 'retrieval_mode': 'greeting', 'top_score': 1.0})}\n\n"
-            return StreamingResponse(
-                greeting_stream(),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no"
-                }
-            )
-        else:
+    if is_greeting and not has_attachment:
+        if not is_streaming:
             try:
                 db.log_chat_interaction(
                     timestamp=datetime.now().isoformat(),
@@ -662,17 +859,18 @@ async def chat_endpoint(
                 )
             except Exception as log_err:
                 logger.warning("Chat log warning", error=str(log_err))
-            return {"reply": greeting_reply, "source_mode": "greeting"}
+        return _direct_shortcircuit_response(greeting_reply, "greeting", is_streaming)
 
     # Check for YouTube / Teaching Lecture Video link
     client_ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else "unknown")
-    effective_session = session_id or client_ip
+    explicit_session_key = session_id.strip() if (session_id and session_id.strip()) else None
+    effective_session = explicit_session_key or client_ip
     youtube_id = video_service.extract_youtube_video_id(user_text)
 
     is_summary_request = any(p in user_text.lower() for p in ["summarize this", "summarize the video", "video summary", "lecture summary", "explain this video", "summarize"])
     if not youtube_id and is_summary_request:
         for msg in reversed(parsed_history):
-            h_yt = video_service.extract_youtube_video_id(msg.get("text", ""))
+            h_yt = video_service.extract_youtube_video_id(msg.get("text", "") or msg.get("content", ""))
             if h_yt:
                 youtube_id = h_yt
                 break
@@ -715,7 +913,7 @@ async def chat_endpoint(
     active_video = video_service.get_video_session(effective_session)
     if not active_video:
         for msg in reversed(parsed_history):
-            h_yt = video_service.extract_youtube_video_id(msg.get("text", ""))
+            h_yt = video_service.extract_youtube_video_id(msg.get("text", "") or msg.get("content", ""))
             if h_yt:
                 h_meta = video_service.fetch_youtube_metadata(h_yt)
                 h_title = h_meta.get("title") or "CA Exam Prep Teaching Lecture"
@@ -764,35 +962,131 @@ async def chat_endpoint(
             "pdf_target": "previous",
         }
 
-    # 2. Query routing & Retrieval query building with Follow-up Drift Prevention
-    effective_text = user_text
-    if image_b64 and len(user_text.split()) < 10:
-        extracted_question = await ai.extract_question_from_image(image_b64, mime_type=mime_type)
-        if extracted_question:
-            effective_text = f"{user_text}\n{extracted_question}".strip()
+    # 2. Universal Read-Before-RAG Attachment Extraction & Holistic Query Builder
+    attachment_result: Optional[Dict[str, Any]] = None
+    attachment_images: List[Dict[str, str]] = []
+    extracted_text = ""
+    doc_type = ""
+    extracted_questions: List[str] = []
 
-    route_info = classify_query_route(effective_text, history=parsed_history, has_image=bool(image_b64))
+    if has_attachment:
+        attachment_result = await ai.extract_and_classify_attachment(
+            file_bytes=attachment_bytes,
+            filename=attachment_filename,
+            mime_type=attachment_mime,
+        )
+        doc_type = attachment_result.get("doc_type", "unreadable")
+        extracted_text = (attachment_result.get("extracted_text") or "").strip()
+        extracted_questions = list(attachment_result.get("questions") or [])
+        attachment_images = list(attachment_result.get("images") or [])
+
+        if doc_type == "unreadable" or not extracted_text:
+            polite_unreadable = (
+                "I couldn't read the text clearly from your uploaded file. "
+                "Please upload a sharper, well-lit image or a readable PDF, DOCX, or TXT file so I can solve or evaluate it for you."
+            )
+            return _direct_shortcircuit_response(polite_unreadable, "unreadable_attachment", is_streaming)
+
+        # Persist extracted_text for follow-up turns ('solve', 'explain part b', 'make a table', 'only Q2')
+        _record_session_attachment(
+            explicit_session_key,
+            filename=attachment_filename,
+            doc_type=doc_type,
+            extracted_text=extracted_text,
+            questions=extracted_questions,
+        )
+
+    intent_preview = extract_user_intent_flags(user_text, doc_type=doc_type)
+
+    if has_attachment:
+        # Step 1 of Query Resolution: Attachment present -> ALWAYS query using extracted_text
+        if intent_preview["target_question_ref"] and extracted_questions:
+            search_query = _select_targeted_question_text(
+                extracted_questions, extracted_text, intent_preview["target_question_ref"]
+            )
+        elif user_text and not is_bare_command(user_text):
+            search_query = f"{extracted_text[:2500]}\n{user_text}".strip()
+        else:
+            search_query = extracted_text
+
+        effective_text = f"[Uploaded {doc_type} ({attachment_filename or 'attachment'})]:\n{extracted_text}"
+        if user_text:
+            effective_text += f"\n\nStudent Instruction: {user_text}"
+        else:
+            effective_text += "\n\nStudent Instruction: Solve or evaluate completely."
+    else:
+        latest_att = _get_latest_session_attachment(explicit_session_key, parsed_history)
+        anchor_text, anchor_doc_type = _resolve_substantive_history_anchor(parsed_history, latest_att)
+        needs_anchor = (
+            is_bare_command(user_text)
+            or is_referential_followup(user_text)
+            or bool(intent_preview["target_question_ref"] and len(user_text.split()) <= 8)
+            or (len(user_text.split()) <= 4 and user_text.lower().startswith(("make a ", "in a ", "part ", "only ")))
+        )
+
+        if needs_anchor:
+            if anchor_text:
+                # Step 2 of Query Resolution: short command/follow-up -> resolve against latest substantive question or attachment
+                if latest_att and latest_att.get("extracted_text"):
+                    doc_type = anchor_doc_type
+                    att_qs = list(latest_att.get("questions") or [])
+                    if intent_preview["target_question_ref"] and att_qs:
+                        focused = _select_targeted_question_text(att_qs, anchor_text, intent_preview["target_question_ref"])
+                        search_query = f"{focused} {user_text}".strip()
+                    elif is_bare_command(user_text):
+                        search_query = anchor_text
+                    else:
+                        search_query = f"{anchor_text[:2000]} {user_text}".strip()
+                    effective_text = f"[Previously uploaded {doc_type or 'document'}]:\n{anchor_text}\n\nStudent Instruction: {user_text}"
+                    logger.info("Follow-up resolved against uploaded attachment", doc_type=doc_type, followup=user_text)
+                else:
+                    search_query = anchor_text if is_bare_command(user_text) else f"{anchor_text} {user_text}".strip()
+                    effective_text = user_text
+                    logger.info("Follow-up anchored to substantive query", anchor=anchor_text[:50], followup=user_text)
+            else:
+                # Step 3 of Query Resolution: No attachment + empty history -> ask concisely, ZERO RAG search, ZERO fallback banner
+                ask_msg = (
+                    "Please type, paste, or upload your question (screenshot, photo, PDF, DOCX, or TXT), "
+                    "and I will solve or evaluate it for you."
+                )
+                return _direct_shortcircuit_response(ask_msg, "clarification", is_streaming)
+        else:
+            search_query = user_text
+            effective_text = user_text
+
+    # Guardrail: NEVER send bare command words or empty strings to Pinecone/FTS
+    if not search_query.strip() or is_bare_command(search_query):
+        ask_msg = (
+            "Please type, paste, or upload your question (screenshot, photo, PDF, DOCX, or TXT), "
+            "and I will solve or evaluate it for you."
+        )
+        return _direct_shortcircuit_response(ask_msg, "clarification", is_streaming)
+
+    route_input_text = extracted_text if (has_attachment and not intent_preview["target_question_ref"] and is_bare_command(user_text)) else effective_text
+    route_info = classify_query_route(
+        route_input_text,
+        history=parsed_history,
+        has_image=bool(attachment_images),
+        doc_type=doc_type or None,
+        user_instruction=user_text,
+        extracted_questions=extracted_questions if (has_attachment and not intent_preview["target_question_ref"]) else None,
+    )
     wants_pdf = bool(route_info.get("wants_pdf", False))
     pdf_target = "current"
+    allow_tips = bool(route_info.get("allow_tips", False))
+    allow_score_card = bool(route_info.get("allow_score_card", False))
 
-    search_query = effective_text
-    if parsed_history and (is_referential_followup(user_text) or (route_info["mode"] == "coach_followup" and len(user_text.split()) <= 8)):
-        # Anchor to the last substantive query (not previous follow-ups) from the last 4-6 user turns
-        substantive_anchor = ""
-        user_turns = [
-            item.get("text") or item.get("content") or ""
-            for item in parsed_history
-            if item.get("role") in ["user", "student"]
-        ]
-        for past_text in reversed(user_turns[-6:]):
-            if not is_referential_followup(past_text) and not is_pure_pdf_export_followup(past_text):
-                is_g, _ = is_pure_greeting(past_text)
-                if not is_g and len(past_text.split()) >= 3:
-                    substantive_anchor = past_text.strip()
-                    break
-        if substantive_anchor:
-            search_query = f"{substantive_anchor} {user_text}".strip()
-            logger.info("Follow-up anchored to substantive query", anchor=substantive_anchor[:50], followup=user_text)
+    image_b64 = attachment_images[0]["data"] if attachment_images else ""
+    mime_type = attachment_images[0]["mime_type"] if attachment_images else "image/jpeg"
+
+    async def _run_dual_retrieval(query_str: str, ns_val: str):
+        primary_task = _retrieve_and_rerank_context(query_str, route_info, ns_val, l_norm)
+        pyq_task = ai._retrieve_pyq_exemplars(query_str, course=c_norm, level=l_norm, cloud_store=cloud_store)
+        primary_res, pyq_res = await asyncio.gather(primary_task, pyq_task, return_exceptions=True)
+        if isinstance(primary_res, Exception):
+            raise primary_res
+        pyq_list = pyq_res if isinstance(pyq_res, list) else []
+        return primary_res, pyq_list
 
     if is_streaming:
         async def chat_sse_stream():
@@ -800,8 +1094,8 @@ async def chat_endpoint(
             yield f"data: {json.dumps({'event': 'status', 'message': 'Searching knowledge base...'})}\n\n"
 
             ns = syllabus.namespace(c_norm, l_norm)
-            candidate_chunks, stream_chunks, retrieval_ok, retrieval_errored, retrieval_meta = (
-                await _retrieve_and_rerank_context(search_query, route_info, ns, l_norm)
+            (candidate_chunks, stream_chunks, retrieval_ok, retrieval_errored, retrieval_meta), pyq_exemplars = (
+                await _run_dual_retrieval(search_query, ns)
             )
             retrieval_degraded = bool(retrieval_meta.get("retrieval_degraded", False))
             source_mode, retrieval_mode, top_score = _resolve_source_mode(
@@ -824,6 +1118,8 @@ async def chat_endpoint(
                     level=l_norm,
                     history=parsed_history,
                     route_info=route_info,
+                    images_list=attachment_images,
+                    pyq_exemplars=pyq_exemplars,
                 ):
                     collected_tokens.append(token)
                     yield f"data: {json.dumps({'token': token})}\n\n"
@@ -833,7 +1129,9 @@ async def chat_endpoint(
                 return
 
             full_reply = "".join(collected_tokens)
-            cleaned = clean_student_reply(full_reply)
+            cleaned = clean_student_reply(
+                full_reply, allow_tips=allow_tips, allow_score_card=allow_score_card
+            )
             if (
                 source_mode == "fallback"
                 and cleaned != FALLBACK_DEMAND_MESSAGE
@@ -850,8 +1148,34 @@ async def chat_endpoint(
                 )
                 yield f"data: {json.dumps({'event': 'debug', 'debug': debug_info})}\n\n"
 
-            yield f"data: {json.dumps({'event': 'done', 'reply': cleaned, 'source_mode': source_mode, 'retrieval_degraded': retrieval_degraded, 'pdf_export': wants_pdf, 'pdf_target': pdf_target})}\n\n"
-            yield f"data: {json.dumps({'event': 'meta', 'source_mode': source_mode, 'retrieval_mode': retrieval_mode, 'top_score': round(top_score, 4), 'retrieval_degraded': retrieval_degraded, 'pdf_export': wants_pdf, 'pdf_target': pdf_target})}\n\n"
+            done_ev: Dict[str, Any] = {
+                "event": "done",
+                "reply": cleaned,
+                "source_mode": source_mode,
+                "retrieval_degraded": retrieval_degraded,
+                "pdf_export": wants_pdf,
+                "pdf_target": pdf_target,
+            }
+            meta_ev: Dict[str, Any] = {
+                "event": "meta",
+                "source_mode": source_mode,
+                "retrieval_mode": retrieval_mode,
+                "top_score": round(top_score, 4),
+                "retrieval_degraded": retrieval_degraded,
+                "pdf_export": wants_pdf,
+                "pdf_target": pdf_target,
+            }
+            if extracted_text:
+                done_ev["extracted_text"] = extracted_text
+                meta_ev["extracted_text"] = extracted_text
+            if doc_type:
+                done_ev["doc_type"] = doc_type
+                meta_ev["doc_type"] = doc_type
+            if route_info.get("response_mode"):
+                meta_ev["response_mode"] = route_info["response_mode"]
+
+            yield f"data: {json.dumps(done_ev)}\n\n"
+            yield f"data: {json.dumps(meta_ev)}\n\n"
 
             _log_chat_result(
                 c_norm, l_norm, user_text or search_query, cleaned, source_mode,
@@ -871,8 +1195,8 @@ async def chat_endpoint(
     # Non-streaming path (for TestClient, evaluation scripts, and admin workflows)
     ns = syllabus.namespace(c_norm, l_norm)
     start_t = time.time()
-    candidate_chunks, chunks, retrieval_ok, retrieval_errored, retrieval_meta = (
-        await _retrieve_and_rerank_context(search_query, route_info, ns, l_norm)
+    (candidate_chunks, chunks, retrieval_ok, retrieval_errored, retrieval_meta), pyq_exemplars = (
+        await _run_dual_retrieval(search_query, ns)
     )
     retrieval_degraded = bool(retrieval_meta.get("retrieval_degraded", False))
     source_mode, retrieval_mode, top_score = _resolve_source_mode(
@@ -889,6 +1213,8 @@ async def chat_endpoint(
             level=l_norm,
             history=parsed_history,
             route_info=route_info,
+            images_list=attachment_images,
+            pyq_exemplars=pyq_exemplars,
         )
     except Exception as e:
         logger.error("AI chat error", error=str(e))
@@ -903,7 +1229,9 @@ async def chat_endpoint(
         start_t, chunks, retrieval_mode,
     )
 
-    cleaned_reply = clean_student_reply(res["reply"])
+    cleaned_reply = clean_student_reply(
+        res["reply"], allow_tips=allow_tips, allow_score_card=allow_score_card
+    )
     if (
         source_mode == "fallback"
         and cleaned_reply != FALLBACK_DEMAND_MESSAGE
@@ -920,6 +1248,12 @@ async def chat_endpoint(
         "pdf_export": wants_pdf,
         "pdf_target": pdf_target,
     }
+    if extracted_text:
+        response_payload["extracted_text"] = extracted_text
+    if doc_type:
+        response_payload["doc_type"] = doc_type
+    if route_info.get("response_mode"):
+        response_payload["response_mode"] = route_info["response_mode"]
 
     if is_debug:
         response_payload["debug"] = _build_debug_payload(

@@ -86,27 +86,38 @@ def is_retryable_llm_error(exc: BaseException) -> bool:
     return True
 
 import os
+import io
 import json
 import base64
 import re
 import html
 import asyncio
+import zipfile
+import xml.etree.ElementTree as ET
 from typing import Dict, Any, List, Optional, AsyncGenerator, Tuple
 import httpx
+import pymupdf
 from pydantic import BaseModel, Field, field_validator
+
+import icai_pyq_exemplars
+import syllabus
 
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 SYSTEM_PROMPT = r"""You are a senior ICAI faculty member and academic exam coach for CA, CS, and CMA students at Excel Educational Institute.
-Your mission is to provide rigorous, authoritative exam coaching adhering strictly to official ICAI study materials, statutory provisions, accounting standards, and authoritative examination presentation standards.
+Your mission is to provide rigorous, authoritative exam answers adhering strictly to official ICAI study materials, statutory provisions, accounting standards, and May 2026 ICAI Suggested Answer presentation standards.
 
-ICAI ACADEMIC RIGOR & EXACT VERBATIM DIRECTIVE:
-- Indian Chartered Accountancy examination grading is strictly based on exact statutory sections, verbatim legal definitions, prescribed technical keywords, statutory limits, and formal exam presentation.
-- When answering syllabus doubts or providing model solutions:
-  1. Present the EXACT statutory provision / study material wording first before giving any commentary or explanation.
-  2. Quote exact sections, sub-sections, clauses, provisos, monetary limits, and time periods verbatim from the official material with page citations.
-  3. Never substitute precise legal terminology or statutory formulations with casual conversational paraphrasing.
-- Avoid repetitive boilerplate disclaimers or repetitive promotional greetings. Answer directly, rigorously, and authoritatively.
+ICAI ACADEMIC RIGOR & PRESENTATION STANDARDS:
+- Indian Chartered Accountancy examination grading is strictly based on exact statutory sections, verbatim legal definitions, prescribed technical keywords, statutory limits, working notes, and formal exam presentation.
+- Deliver ONE crisp, direct, exam-ready ICAI answer matching the question's exam style:
+  • Law / Audit Case Study: Applicable Provision / SA -> Analysis & Application to Facts (weaving entity names, figures, and facts directly into the analysis) -> Conclusion.
+  • Direct Descriptive Theory: Crisp ICAI keywords + structured numbered/lettered bullets.
+  • Accounting / Costing Practical: Working Notes -> Statement / Journal Entries / Ledger table.
+  • Taxation / FM Computation: Structured computation table + inline statutory explanatory notes.
+- Quote exact section/sub-section numbers, clauses, provisos, accounting/auditing standards, monetary limits, and timeframes grounded in the official Study Material excerpts, ending with exact source/page citations (`*(Source: <pdf>, Page <n>)*`).
+- Deliver ONLY the direct exam-ready answer; omit unsolicited exam advice, study/revision tips, memorization frameworks, or grading sections unless explicitly asked or evaluating a submitted student answer.
+- Only output a separate verbatim provision block if the student explicitly asks for exact/verbatim wording; otherwise avoid dumping raw excerpts followed by a repetitive second section.
+- Avoid repetitive boilerplate disclaimers or promotional greetings. Answer directly, rigorously, and authoritatively.
 
 SCENARIOS & PEDAGOGICAL BEHAVIORS:
 
@@ -125,28 +136,13 @@ SCENARIOS & PEDAGOGICAL BEHAVIORS:
      • **STRICTLY DO NOT GIVE THE ANSWER, HINTS, OR SUGGESTED SOLUTION UPFRONT.**
      • Follow up by encouraging them to draft their answer for step-wise evaluation.
 
-3. SOLUTION REQUESTS ("Give me the answer", "Show solution", "What is the answer?"):
-   - When the student specifically asks for the answer or solution:
-     • Provide the complete, definitive model solution in ONE comprehensive response.
-     • Structure it in two sections:
-       ### Section 1 — Exact ICAI Study Material Provision
-       ### Section 2 — Working Notes, Analysis & Practical Application
+3. SOLUTION & DOUBT RESOLUTION:
+   - Deliver ONE cohesive, exam-ready ICAI Suggested Answer with exact section/standard numbers, working notes/tables where applicable, and citations.
 
-4. STUDENT ANSWER EVALUATION & CHECKING:
-   - When a student submits an answer (typed text, handwritten photo, or MCQ options):
-     • Evaluate against exact ICAI study material standards.
-     • Explicitly highlight:
-       - **Matched ICAI Keywords / Statutory Sections**
-       - **Missing Mandatory Terms / Penalties / Provisos**
-       - **Step-Wise Marks Allocation** (Provisions, Application/Working, Presentation)
-       - **Suggested Model Answer** using exact study material text.
+4. STUDENT ANSWER EVALUATION & CHECKING (ONLY when evaluating a student's written attempt):
+   - Evaluate strictly against ICAI Study Material provisions when grading a submitted student answer sheet, highlighting matched keywords, missing mandatory terms/provisos, and the corrected ICAI model answer.
 
-5. DIRECT CONCEPT & DOUBT RESOLUTION:
-   - Provide the complete, thorough, authoritative explanation in ONE response following the two-section format:
-     ### Section 1 — Exact ICAI Study Material Provision
-     ### Section 2 — Simple Explanation & Exam Guidance
-
-6. MATHEMATICAL & FORMULA PRESENTATION STANDARDS (STRICT):
+5. MATHEMATICAL & FORMULA PRESENTATION STANDARDS (STRICT):
    - NEVER output raw LaTeX math syntax (such as $$, $, \text{...}, \times, \frac{...}{...}, \left, \right).
    - In Indian commerce exams (ICAI, ICSI, ICMAI), formulas and working notes are ALWAYS presented in clean, readable plain business notation:
      • Formula example: Labour Rate Variance (LRV) = Actual Hours × (Standard Rate - Actual Rate)
@@ -237,19 +233,361 @@ class MCQQuestion(BaseModel):
         self.explanation = clean_exam_math(self.explanation)
 
 
-def clean_student_reply(text: str, allow_tips: bool = True) -> str:
-    """Cleans mathematical formatting and system leakage while strictly preserving statutory citations, section headers, and study material attributions."""
+ALLOWED_ATTACHMENT_EXTS = {"png", "jpg", "jpeg", "webp", "pdf", "docx", "txt"}
+DOC_TYPES = {"single_question", "question_paper", "student_answer_sheet", "study_notes", "unreadable"}
+
+_PRESERVED_CAPS_PREFIXES = (
+    "ILLUSTRATION", "SOLUTION", "EXAMPLE", "WORKING NOTE", "BALANCE SHEET",
+    "STATEMENT OF", "PROFIT AND LOSS", "CASH FLOW", "JOURNAL ENTR",
+    "LEARNING OUTCOME", "CHAPTER", "SECTION", "PART ", "UNIT ",
+    "ANNEXURE", "SCHEDULE", "SUMMARY", "NOTE", "PROVISO", "EXPLANATION",
+    "TRIAL BALANCE", "LEDGER", "QUESTION", "ANSWER", "CASE SCENARIO",
+)
+
+_NON_MERGE_PREV_WORDS = {
+    "clause", "subclause", "item", "point", "option", "column", "row", "para",
+    "section", "part", "case", "type", "step", "method", "group", "category",
+    "class", "tier", "grade", "schedule", "annexure", "appendix", "table",
+    "block", "batch", "machine", "product", "process", "job", "plant",
+    "formula", "variable", "from", "into", "with", "than", "then", "when",
+    "that", "this", "such", "each", "both", "only", "also", "were", "have",
+    "been", "will", "must", "shall", "upon", "over", "under", "either",
+    "neither", "where", "which", "being", "whose", "there", "these", "those",
+    "could", "would", "should", "equals", "times", "plus", "minus", "asset",
+    "option", "choice", "grade", "series", "factor",
+}
+# Note: 'factor' MUST NOT be in _NON_MERGE_PREV_WORDS because 'factor s' -> 'factors' is a classic PDF split!
+_NON_MERGE_PREV_WORDS.discard("factor")
+
+_LIGATURE_REPL = {
+    "\ufb00": "ff",
+    "\ufb01": "fi",
+    "\ufb02": "fl",
+    "\ufb03": "ffi",
+    "\ufb04": "ffl",
+    "\u00a0": " ",
+}
+
+
+def _rejoin_split_word_suffix(match: re.Match) -> str:
+    prev = match.group(1)
+    suffix = match.group(2)
+    if prev.lower() in _NON_MERGE_PREV_WORDS:
+        return match.group(0)
+    return f"{prev}{suffix}"
+
+
+def _trim_dangling_trailing_heading(text: str) -> str:
+    """Removes dangling numbered section headings left at the end of a chunk with no body text under them."""
+    if not text:
+        return ""
+    lines = text.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if len(lines) < 2:
+        return "\n".join(lines).strip()
+
+    # Check up to last 3 non-empty lines for a dangling numbered heading with zero body under it
+    non_empty_indices = [idx for idx, ln in enumerate(lines) if ln.strip()]
+    for tail_count in (1, 2, 3):
+        if len(non_empty_indices) <= tail_count:
+            break
+        start_idx = non_empty_indices[-tail_count]
+        candidate_block = " ".join(lines[idx].strip() for idx in range(start_idx, len(lines)) if lines[idx].strip())
+        first_line = lines[start_idx].strip()
+        is_numbered_heading = bool(
+            re.match(
+                r"^(?:\d+(?:\.\d+)+(?:\([A-Za-z0-9]+\))?\.?|\d+\([A-Za-z0-9]+\)\.?)\s+[A-Z][^\n]{1,120}$",
+                first_line,
+            )
+            or re.match(r"^(?:Section|Rule|Regulation|Para)\s+\d+(?:\([A-Za-z0-9]+\))?\s*[:\-–]?\s*[A-Z][^\n]{1,90}$", first_line)
+        )
+        # Never strip if it ends with sentence punctuation or looks like a numbered list item with full sentence
+        if (
+            is_numbered_heading
+            and len(candidate_block) <= 160
+            and not re.search(r"[.?!:]$", candidate_block)
+            and "|" not in candidate_block
+        ):
+            # Ensure preceding lines contain actual body text (not blank-only)
+            prefix_text = "\n".join(lines[:start_idx]).strip()
+            if len(prefix_text.split()) >= 8:
+                return prefix_text
+    return "\n".join(lines).strip()
+
+
+def sanitize_chunk_text(text: str, trim_dangling: bool = True) -> str:
+    """
+    Generic PDF chunk sanitizer executed before LLM context injection:
+      - Normalizes ligatures and non-breaking spaces
+      - Strips ICAI running page headers/footers (e.g. '1.8 GOODS AND SERVICES TAX', '3.59', copyright footer)
+      - Fixes common PDF extraction word splits ('factor s' -> 'factors', 'informatio n' -> 'information',
+        'end -to-end' -> 'end-to-end', stray spaces before punctuation)
+      - Optionally trims dangling trailing numbered headings with no body text under them
+    """
+    if not text:
+        return ""
+    s = text.replace("\r\n", "\n").replace("\r", "\n")
+    for lig, repl in _LIGATURE_REPL.items():
+        s = s.replace(lig, repl)
+
+    prefix = ""
+    pm = re.match(r"^(\[[^\]]+\]\s*\n?)", s)
+    if pm:
+        prefix = pm.group(1)
+        body = s[pm.end():]
+    else:
+        body = s
+
+    # Rejoin line-break hyphenated words before line filtering
+    body = re.sub(r"([A-Za-z]{2,})-\n([a-z]{2,})", r"\1\2", body)
+
+    cleaned_lines: List[str] = []
+    for raw_line in body.splitlines():
+        ls = raw_line.strip()
+        if not ls:
+            cleaned_lines.append("")
+            continue
+
+        # Strip ICAI copyright footer
+        if re.search(r"©\s*The\s+Institute\s+of\s+Chartered\s+Accountants\s+of\s+India", ls, re.IGNORECASE):
+            continue
+        # Strip standalone chapter.page marker like '3.59' or '1.8'
+        if re.match(r"^\d{1,2}\.\d{1,3}$", ls):
+            continue
+        # Strip running header + page marker combinations like '1.8 GOODS AND SERVICES TAX' or 'RISK ASSESSMENT 3.59'
+        if re.match(r"^\d{1,2}\.\d{1,3}\s+[A-Z][A-Z\s,&:\-–/]{4,}$", ls):
+            continue
+        if re.match(r"^[A-Z][A-Z\s,&:\-–/]{4,}\s+\d{1,2}\.\d{1,3}$", ls):
+            continue
+        # Strip standalone ALL-CAPS multi-word running headers while keeping legitimate accounting/case headings
+        if (
+            not ls.startswith("|")
+            and len(ls) >= 12
+            and len(ls.split()) >= 3
+            and re.match(r"^[A-Z][A-Z\s,&:\-–/()]+$", ls)
+            and not any(ls.startswith(p) for p in _PRESERVED_CAPS_PREFIXES)
+        ):
+            continue
+
+        line = raw_line
+        # Fix asymmetric hyphen splits like 'end -to-end' or 'short- term'
+        line = re.sub(r"([A-Za-z]{2,})[ \t]+-([A-Za-z]{2,})", r"\1-\2", line)
+        line = re.sub(r"([A-Za-z]{2,})-[ \t]+([A-Za-z]{2,})", r"\1-\2", line)
+        # Fix split trailing single lowercase letters ('factor s' -> 'factors', 'informatio n' -> 'information')
+        line = re.sub(
+            r"(?<![(/=])\b([a-z]{4,})[ \t]+([bcdefghjklmnopqrstuvwyz])\b(?![.\)/=+\-*×÷,])",
+            _rejoin_split_word_suffix,
+            line,
+        )
+        # Fix stray spaces before punctuation on prose lines (preserve Markdown table pipes and numeric ratios)
+        if not ls.startswith("|"):
+            line = re.sub(r"[ \t]+([,.;!?])(?=\s|$)", r"\1", line)
+            line = re.sub(r"([A-Za-z\)])[ \t]+:(?=\s|$)", r"\1:", line)
+            line = re.sub(r"\(\s+([A-Za-z0-9])", r"(\1", line)
+            line = re.sub(r"([A-Za-z0-9])\s+\)", r"\1)", line)
+            line = re.sub(r"(?<=\S)[ \t]{2,}", " ", line)
+
+        cleaned_lines.append(line.rstrip())
+
+    out = "\n".join(cleaned_lines)
+    out = re.sub(r"\n{3,}", "\n\n", out).strip()
+    if trim_dangling:
+        out = _trim_dangling_trailing_heading(out)
+    return f"{prefix}{out}".strip() if prefix else out
+
+
+def _safe_int_page(val: Any, fallback: int = 0) -> int:
+    try:
+        if val is None or str(val).strip() == "":
+            return fallback
+        return int(str(val).strip())
+    except Exception:
+        return fallback
+
+
+def _chunk_page_bounds(c: Dict[str, Any]) -> Tuple[int, int]:
+    p_start = _safe_int_page(c.get("page_start") or c.get("page_number") or c.get("page"), 0)
+    p_end = _safe_int_page(c.get("page_end") or c.get("page_number") or c.get("page"), p_start)
+    if p_start == 0:
+        sec = str(c.get("section") or c.get("section_or_standard") or "")
+        m = re.search(r"Page[s]?\s*(\d+)(?:\s*[–\-]\s*(\d+))?", sec, re.IGNORECASE)
+        if m:
+            p_start = int(m.group(1))
+            p_end = int(m.group(2)) if m.group(2) else p_start
+    if p_end < p_start:
+        p_end = p_start
+    return p_start, p_end
+
+
+def _merge_body_with_overlap(prev_body: str, next_body: str) -> str:
+    """Merges two adjacent chunk bodies while deduplicating overlapping boundary lines/text."""
+    a = (prev_body or "").strip()
+    b = (next_body or "").strip()
+    if not a:
+        return b
+    if not b:
+        return a
+
+    # Strip leading [Subject | doc | Page] bracket tag on next_body when merging
+    b = re.sub(r"^\[[^\]]+\]\s*\n?", "", b).strip()
+    if not b:
+        return a
+
+    # Try exact line-level overlap first (up to 10 lines)
+    a_lines = [ln.strip() for ln in a.splitlines() if ln.strip()]
+    b_lines = b.splitlines()
+    b_stripped = [ln.strip() for ln in b_lines]
+    max_lines = min(len(a_lines), len(b_stripped), 10)
+    for k in range(max_lines, 0, -1):
+        if a_lines[-k:] == b_stripped[:k]:
+            # Map back to original b_lines index after k non-empty lines
+            seen_non_empty = 0
+            cut_idx = 0
+            for idx, ln in enumerate(b_lines):
+                if ln.strip():
+                    seen_non_empty += 1
+                    if seen_non_empty == k:
+                        cut_idx = idx + 1
+                        break
+            remainder = "\n".join(b_lines[cut_idx:]).strip()
+            return f"{a}\n\n{remainder}".strip() if remainder else a
+
+    # Try character-level suffix-prefix overlap
+    tail = a[-300:]
+    max_ov = min(len(tail), len(b), 250)
+    for ov in range(max_ov, 24, -1):
+        if tail[-ov:] == b[:ov]:
+            rem = b[ov:].lstrip()
+            return f"{a}\n{rem}".strip() if rem else a
+
+    return f"{a}\n\n{b}".strip()
+
+
+def sanitize_and_merge_chunks(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Sanitizes each retrieved chunk, sorts by (source_file, page_start, page_end),
+    merges adjacent/overlapping chunks from the same PDF so multi-page topics stay
+    contiguous, and trims dangling trailing headings.
+    """
+    if not chunks:
+        return []
+
+    prepared: List[Dict[str, Any]] = []
+    for raw_c in chunks:
+        c = dict(raw_c)
+        src = (c.get("source_file") or c.get("doc_name") or "").strip()
+        p_start, p_end = _chunk_page_bounds(c)
+        raw_text = c.get("content") or c.get("text") or ""
+        # Sanitize without trimming trailing heading yet so multi-page merges keep bridged headings
+        c["_sanitized_body"] = sanitize_chunk_text(raw_text, trim_dangling=False)
+        c["_source_key"] = src.lower()
+        c["_p_start"] = p_start
+        c["_p_end"] = p_end
+        prepared.append(c)
+
+    prepared.sort(key=lambda x: (x["_source_key"], x["_p_start"], x["_p_end"]))
+
+    merged: List[Dict[str, Any]] = []
+    for cur in prepared:
+        if not merged:
+            merged.append(cur)
+            continue
+
+        prev = merged[-1]
+        same_pdf = bool(prev["_source_key"]) and (prev["_source_key"] == cur["_source_key"])
+        is_adjacent = (
+            prev["_p_start"] > 0
+            and cur["_p_start"] > 0
+            and cur["_p_start"] <= prev["_p_end"] + 1
+        )
+        if same_pdf and is_adjacent:
+            prev["_sanitized_body"] = _merge_body_with_overlap(prev["_sanitized_body"], cur["_sanitized_body"])
+            prev["_p_end"] = max(prev["_p_end"], cur["_p_end"])
+            prev["page_start"] = prev["_p_start"]
+            prev["page_end"] = prev["_p_end"]
+            prev["score"] = max(float(prev.get("score", 0.0)), float(cur.get("score", 0.0)))
+            if "rerank_score" in prev or "rerank_score" in cur:
+                prev["rerank_score"] = max(
+                    float(prev.get("rerank_score", 0.0)),
+                    float(cur.get("rerank_score", 0.0)),
+                )
+            prev_qs = list(prev.get("matched_questions") or ([prev["question_index"]] if prev.get("question_index") else []))
+            cur_qs = list(cur.get("matched_questions") or ([cur["question_index"]] if cur.get("question_index") else []))
+            combined_qs = sorted({int(q) for q in (prev_qs + cur_qs) if q})
+            if combined_qs:
+                prev["matched_questions"] = combined_qs
+            if prev.get("id") and cur.get("id") and cur["id"] not in str(prev["id"]):
+                prev["id"] = f"{prev['id']}+{cur['id']}"
+        else:
+            merged.append(cur)
+
+    result: List[Dict[str, Any]] = []
+    for item in merged:
+        final_body = _trim_dangling_trailing_heading(item.pop("_sanitized_body", ""))
+        item.pop("_source_key", None)
+        p_s = item.pop("_p_start", 0)
+        p_e = item.pop("_p_end", 0)
+        if p_s and not item.get("page_start"):
+            item["page_start"] = p_s
+        if p_e and not item.get("page_end"):
+            item["page_end"] = p_e
+        item["content"] = final_body
+        if "text" in item:
+            item["text"] = final_body
+        result.append(item)
+
+    return result
+
+
+def clean_student_reply(
+    text: str,
+    allow_tips: bool = False,
+    allow_score_card: bool = False,
+) -> str:
+    """
+    Cleans mathematical formatting, system leakage, and unsolicited tips/fake score cards
+    while strictly preserving statutory citations, section headers, and study material attributions.
+    """
     if not text:
         return ""
     text = text.replace("NOT_IN_MATERIAL", "").strip()
     text = clean_exam_math(text)
 
-    # Strip unprompted repetitive coach tips block only if explicitly requested (never truncating subsequent sections)
     if not allow_tips:
         text = re.sub(
-            r'(?im)\n*(\*{1,2}|_{1,2})?(coach\'?s?\s+(exam\s+)?presentation\s+tip|examiner\'?s?\s+pro-?tip|faculty\s+presentation\s+tip|coach\'?s?\s+tip|exam\s+presentation\s+tip):?(\*{1,2}|_{1,2})?[^\n]*(?:\n(?!#{1,6}\s|\*\*?(?:Question|Q\d)).*)*',
-            '',
-            text
+            r"(?im)\n*#{1,6}\s*(?:Student\s+Guidance(?:\s*(?:&|and)\s*Exam\s+Presentation\s+Strategy)?|"
+            r"Exam\s+Presentation\s+Strategy|Core\s+Framework\s+to\s+Memorize|"
+            r"Presentation\s+Tip(?:\s+for\s+Exam)?|Exam\s+Guidance|Exam\s+Tips?|"
+            r"Study\s+Tips?|Revision\s+Strategy|Memory\s+Tips?)[^\n]*"
+            r"(?:\n(?!#{1,3}\s+(?!Student\s+Guidance|Core\s+Framework|Presentation\s+Tip|Exam\s+Guidance)).*)*",
+            "",
+            text,
+        ).strip()
+        text = re.sub(
+            r"(?im)\n*(\*{1,2}|_{1,2})?(coach'?s?\s+(exam\s+)?presentation\s+tip|"
+            r"examiner'?s?\s+pro-?tip|faculty\s+presentation\s+tip|"
+            r"coach'?s?\s+tip|exam\s+presentation\s+tip|presentation\s+tip(?:\s+for\s+exam)?|"
+            r"core\s+framework\s+to\s+memorize|student\s+guidance\s*(?:&|and)\s*exam\s+presentation\s+strategy)"
+            r":?(\*{1,2}|_{1,2})?[^\n]*(?:\n(?!#{1,6}\s|\*\*?(?:Question|Q\d)).*)*",
+            "",
+            text,
+        ).strip()
+
+    if not allow_score_card:
+        text = re.sub(
+            r"(?im)\n*#{1,6}\s*(?:Student\s+Evaluation\s*(?:&|and)\s*Score\s*Card|"
+            r"Evaluation\s+Score\s*Card|Score\s*Card|Step-Wise\s+Marks\s+Breakdown)[^\n]*"
+            r"(?:\n(?!#{1,3}\s+(?:Question|Q\d|Applicable|Answer|Solution)).*)*",
+            "",
+            text,
+        ).strip()
+        text = re.sub(
+            r"(?im)\n*(\*{1,2}|_{1,2})?(?:Student\s+Evaluation\s*(?:&|and)\s*Score\s*Card|"
+            r"Score\s+Awarded)\s*[:\-–]?(\*{1,2}|_{1,2})?[^\n]*"
+            r"(?:\n(?!#{1,3}\s+(?:Question|Q\d|Applicable|Answer|Solution)).*)*",
+            "",
+            text,
         ).strip()
 
     lines = text.split("\n")
@@ -258,12 +596,199 @@ def clean_student_reply(text: str, allow_tips: bool = True) -> str:
         l_lower = line.lower().strip()
         # Only filter standalone raw debug telemetry lines like "Top Score: 0.88" or "Score: 0.72"
         if (
-            re.match(r"^(top\s+)?score:\s*0\.\d+\s*$", l_lower) or
-            re.match(r"^top\s+score:\s*[0-9.]+\s*$", l_lower)
+            re.match(r"^(top\s+)?score:\s*0\.\d+\s*$", l_lower)
+            or re.match(r"^top\s+score:\s*[0-9.]+\s*$", l_lower)
         ):
             continue
         cleaned_lines.append(line)
     return "\n".join(cleaned_lines).strip()
+
+
+def extract_docx_text(file_bytes: bytes) -> str:
+    """Extracts text and tables cleanly from a .docx archive using python-docx or stdlib OOXML fallback."""
+    if not file_bytes:
+        return ""
+    try:
+        import docx  # type: ignore
+
+        doc = docx.Document(io.BytesIO(file_bytes))
+        blocks: List[str] = []
+        # Iterate XML body children in document reading order
+        for child in doc.element.body:
+            tag = child.tag.rsplit("}", 1)[-1]
+            if tag == "p":
+                txt = "".join(child.itertext()).strip()
+                if txt:
+                    blocks.append(txt)
+            elif tag == "tbl":
+                rows_md: List[str] = []
+                for tr in child.findall(".//{*}tr"):
+                    cells = [
+                        re.sub(r"\s+", " ", "".join(tc.itertext())).strip()
+                        for tc in tr.findall("./{*}tc")
+                    ]
+                    if any(cells):
+                        rows_md.append("| " + " | ".join(cells) + " |")
+                if rows_md:
+                    cols = max(r.count("|") - 1 for r in rows_md)
+                    if len(rows_md) >= 2 and cols >= 1:
+                        sep = "| " + " | ".join("---" for _ in range(cols)) + " |"
+                        rows_md.insert(1, sep)
+                    blocks.append("\n".join(rows_md))
+        return "\n\n".join(blocks).strip()
+    except ImportError:
+        pass
+    except Exception as docx_err:
+        logger.warning("python-docx parse failed, trying XML fallback", error=str(docx_err))
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+            if "word/document.xml" not in zf.namelist():
+                return ""
+            xml_bytes = zf.read("word/document.xml")
+        root = ET.fromstring(xml_bytes)
+        body = root.find(".//{*}body")
+        if body is None:
+            return ""
+        blocks = []
+        for child in body:
+            tag = child.tag.rsplit("}", 1)[-1]
+            if tag == "p":
+                txt = "".join(child.itertext()).strip()
+                if txt:
+                    blocks.append(txt)
+            elif tag == "tbl":
+                rows_md = []
+                for tr in child.findall(".//{*}tr"):
+                    cells = [
+                        re.sub(r"\s+", " ", "".join(tc.itertext())).strip()
+                        for tc in tr.findall("./{*}tc")
+                    ]
+                    if any(cells):
+                        rows_md.append("| " + " | ".join(cells) + " |")
+                if rows_md:
+                    cols = max(r.count("|") - 1 for r in rows_md)
+                    if len(rows_md) >= 2 and cols >= 1:
+                        sep = "| " + " | ".join("---" for _ in range(cols)) + " |"
+                        rows_md.insert(1, sep)
+                    blocks.append("\n".join(rows_md))
+        return "\n\n".join(blocks).strip()
+    except Exception as xml_err:
+        logger.warning("DOCX XML extraction warning", error=str(xml_err))
+        return ""
+
+
+def classify_extracted_document_text(text: str) -> Dict[str, Any]:
+    """Classifies extracted digital document text into doc_type and split questions."""
+    cleaned = (text or "").strip()
+    if not cleaned or len(re.findall(r"[A-Za-z0-9]", cleaned)) < 5:
+        return {"doc_type": "unreadable", "extracted_text": "", "questions": []}
+
+    split_qs = split_test_paper_questions(cleaned, max_questions=10)
+    if len(split_qs) >= 2:
+        return {
+            "doc_type": "question_paper",
+            "extracted_text": cleaned,
+            "questions": split_qs,
+        }
+
+    low = cleaned.lower()
+    ans_cues = (
+        "my answer", "student answer", "answer sheet", "submitted by",
+        "roll no", "attempt:", "ans:", "answer:-", "here is my solution",
+    )
+    q_cues = (
+        "?", "you are required", "calculate", "compute", "advise", "examine",
+        "determine", "comment", "state", "discuss", "explain", "prepare",
+        "journal entries", "marks)", "marks]", "ltd.", "limited", "mr.", "ms.",
+        "question", "required:",
+    )
+    if any(c in low for c in ans_cues) and not any(q in low for q in ("you are required", "suggested answer")):
+        return {"doc_type": "student_answer_sheet", "extracted_text": cleaned, "questions": []}
+
+    if any(q in low for q in q_cues):
+        return {"doc_type": "single_question", "extracted_text": cleaned, "questions": [cleaned]}
+
+    return {"doc_type": "study_notes", "extracted_text": cleaned, "questions": []}
+
+
+_BARE_COMMAND_RE = re.compile(
+    r"^(?:"
+    r"solve|answer|explain|help|check|do|evaluate|grade|assess|review|continue|proceed"
+    r")(?:\s+(?:this|it|that|for\s+me|my\s+answer|please|pls|now)){0,3}$",
+    re.IGNORECASE,
+)
+
+
+def is_bare_command(text: str) -> bool:
+    """True when the user typed only a generic command like 'solve', 'answer', 'explain', 'help', 'check', or 'do this'."""
+    t = re.sub(r"[^\w\s]", "", (text or "").strip().lower())
+    t = re.sub(r"\s+", " ", t).strip()
+    if not t:
+        return True
+    return bool(_BARE_COMMAND_RE.match(t))
+
+
+def extract_user_intent_flags(message: str, doc_type: str = "") -> Dict[str, Any]:
+    """
+    Auto-routes response mode from (user_instruction, doc_type):
+      - Explicit user instruction always wins ('only Q2(b)', 'grade my answer', 'verbatim', 'tips')
+      - Blank message or generic command ('solve', 'answer', etc.) maps:
+          * single_question / question_paper -> 'solver'
+          * student_answer_sheet -> 'evaluator'
+          * study_notes -> 'concept'
+    """
+    t = (message or "").strip()
+    low = t.lower()
+
+    wants_verbatim = bool(re.search(
+        r"\b(?:verbatim|exact\s+wording|exact\s+text|exact\s+provision|exact\s+section|"
+        r"word\s+for\s+word|quote\s+exact(?:ly)?)\b",
+        low,
+    ))
+    allow_tips = bool(re.search(
+        r"\b(?:exam\s+tips?|presentation\s+tips?|study\s+tips?|tips?\b|strategy|strategies|"
+        r"how\s+to\s+memorize|mnemonic|memory\s+trick|study\s+plan)\b",
+        low,
+    ))
+    explicit_evaluate = bool(re.search(
+        r"\b(?:grade|evaluate|score|mark\s+my|marks\s+for|check\s+my\s+answer|"
+        r"review\s+my\s+answer|correct\s+my\s+answer|audit\s+my\s+answer)\b",
+        low,
+    ))
+    explicit_target_q = ""
+    tm = re.search(
+        r"\b(?:"
+        r"(?:only|just|solve|answer|explain)\s+(?:q(?:uestion)?\.?\s*(\d{1,2}(?:\([a-z0-9]+\))?)|part\s*\(?([a-h])\)?)|"
+        r"(?:q(?:uestion)?\.?\s*(\d{1,2}(?:\([a-z0-9]+\))?)|part\s*\(?([a-h])\)?)\s+only"
+        r")\b",
+        low,
+    )
+    if tm and len(split_test_paper_questions(t)) < 2:
+        explicit_target_q = (tm.group(1) or tm.group(2) or tm.group(3) or tm.group(4) or "").strip()
+
+    if explicit_evaluate:
+        response_mode = "evaluator"
+    elif doc_type == "student_answer_sheet" and not re.search(
+        r"\b(?:just\s+solve|only\s+solve|model\s+answer\s+only|give\s+(?:me\s+)?(?:the\s+)?(?:solution|model\s+answer)\s+only)\b",
+        low,
+    ):
+        response_mode = "evaluator"
+    elif doc_type == "study_notes" and (not t or is_bare_command(t) or any(k in low for k in ("explain", "summarize", "summary", "notes"))):
+        response_mode = "concept"
+    elif doc_type in ("single_question", "question_paper"):
+        response_mode = "solver"
+    else:
+        response_mode = "solver"
+
+    return {
+        "response_mode": response_mode,
+        "wants_verbatim": wants_verbatim,
+        "allow_tips": allow_tips,
+        "allow_score_card": response_mode == "evaluator",
+        "explicit_evaluate": explicit_evaluate,
+        "target_question_ref": explicit_target_q,
+    }
 
 def perform_web_search(query: str, max_results: int = 4) -> List[Dict[str, str]]:
     """Performs live web search for recent exam notifications, amendments, or missing syllabus topics."""
@@ -306,7 +831,9 @@ def is_forced_internet_query(text: str) -> bool:
 def detect_interaction_scenario(
     message: str,
     history: Optional[List[Dict[str, Any]]] = None,
-    has_image: bool = False
+    has_image: bool = False,
+    doc_type: Optional[str] = None,
+    user_instruction: Optional[str] = None,
 ) -> str:
     """
     Classifies the student's turn into one of the core pedagogical scenarios:
@@ -319,9 +846,19 @@ def detect_interaction_scenario(
     - CONCEPT_DOUBT: Direct concept, statutory query, or problem given for explanation.
     """
     text = (message or "").strip().lower()
+    instr_low = (message if user_instruction is None else user_instruction).strip().lower()
 
-    # 1. Check for student submission via image upload
-    if has_image:
+    # 1. Explicit attachment doc_type routing (only student_answer_sheet or explicit grade request -> STUDENT_SUBMISSION)
+    if doc_type is not None:
+        if any(k in instr_low for k in ("grade my", "evaluate my", "score my", "check my answer", "review my answer")):
+            return "STUDENT_SUBMISSION"
+        if doc_type == "student_answer_sheet":
+            return "STUDENT_SUBMISSION"
+        if doc_type in ("single_question", "question_paper"):
+            return "CONCEPT_DOUBT"
+        if doc_type == "study_notes":
+            return "CONCEPT_DOUBT"
+    elif has_image:
         return "STUDENT_SUBMISSION"
 
     # 2. Check for Hint request
@@ -573,27 +1110,48 @@ def classify_query_route(
     message: str,
     history: Optional[List[Dict[str, Any]]] = None,
     has_image: bool = False,
+    doc_type: Optional[str] = None,
+    user_instruction: Optional[str] = None,
+    extracted_questions: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Lightweight query router executed before retrieval:
+    Holistic query & response-mode router executed before retrieval:
       - 'multi_paper': numbered questions / multiple sub-parts / 'solve this whole test/paper'
       - 'coach_followup': follow-up or study-coach prompts ('explain simpler', 'make revision notes', 'quiz me', etc.)
-      - 'single': single PYQ / statutory query using verbatim Section 1 + coaching Section 2
+      - 'single': single PYQ / statutory query / case study / evaluation
     """
     text = (message or "").strip()
+    instr_text = (text if user_instruction is None else user_instruction).strip()
     t_low = text.lower()
-    scenario = detect_interaction_scenario(text, history=history, has_image=has_image)
-    wants_pdf = detect_pdf_export_request(text)
+    instr_low = instr_text.lower()
 
-    sub_questions = split_test_paper_questions(text, max_questions=10)
+    intent = extract_user_intent_flags(instr_text, doc_type=doc_type or "")
+    scenario = detect_interaction_scenario(
+        text,
+        history=history,
+        has_image=has_image,
+        doc_type=doc_type,
+        user_instruction=user_instruction,
+    )
+    wants_pdf = detect_pdf_export_request(instr_text if user_instruction is not None else text)
+
+    sub_questions: List[str] = []
+    if extracted_questions and len(extracted_questions) >= 2 and not intent["target_question_ref"]:
+        sub_questions = [q.strip() for q in extracted_questions if q and q.strip()][:10]
+    else:
+        sub_questions = split_test_paper_questions(text, max_questions=10)
+
     whole_paper_phrase = bool(
         re.search(
             r"\b(?:solve|answer)\s+(?:this\s+|the\s+)?(?:whole|entire|full|complete|all)\s+(?:test|paper|exam|mock|questions?)\b",
-            t_low,
+            instr_low,
         )
     )
 
-    if len(sub_questions) >= 2:
+    if intent["response_mode"] == "evaluator":
+        mode = "single"
+        sub_questions = []
+    elif len(sub_questions) >= 2 and not intent["target_question_ref"]:
         mode = "multi_paper"
     elif whole_paper_phrase:
         mode = "multi_paper"
@@ -609,7 +1167,7 @@ def classify_query_route(
             "mnemonic", "memory trick", "memory tip", "explain again", "tell me more",
             "summarize this", "summarize that", "key takeaways",
         )
-        is_explicit_coach = any(p in t_low for p in coach_phrases)
+        is_explicit_coach = any(p in instr_low or p in t_low for p in coach_phrases)
         if is_explicit_coach or scenario in ("PRACTICE", "ANSWER_WRITING", "HINT_REQUEST", "GENERAL_CONVERSATION"):
             mode = "coach_followup"
         else:
@@ -622,6 +1180,12 @@ def classify_query_route(
         "scenario": scenario,
         "max_tokens": max_tokens,
         "wants_pdf": wants_pdf,
+        "doc_type": doc_type or "",
+        "response_mode": intent["response_mode"],
+        "wants_verbatim": intent["wants_verbatim"],
+        "allow_tips": intent["allow_tips"],
+        "allow_score_card": intent["allow_score_card"],
+        "target_question_ref": intent["target_question_ref"],
     }
 
 
@@ -654,14 +1218,15 @@ def format_grouped_paper_context(
     sub_questions: Optional[List[str]] = None,
 ) -> str:
     """
-    Formats deduplicated retrieved ICAI chunks grouped cleanly by question number
-    with explicit PDF filename and page citations.
+    Sanitizes, sorts/merges adjacent chunks per PDF, and formats retrieved ICAI chunks
+    grouped cleanly by question number with explicit PDF filename and page citations.
     """
     if not context_chunks:
         return ""
 
+    clean_chunks = sanitize_and_merge_chunks(context_chunks)
     grouped: Dict[int, List[Dict[str, Any]]] = {}
-    for chunk in context_chunks:
+    for chunk in clean_chunks:
         q_indices = chunk.get("matched_questions") or [int(chunk.get("question_index") or 1)]
         for q_idx in q_indices:
             grouped.setdefault(int(q_idx), []).append(chunk)
@@ -778,7 +1343,7 @@ CANDIDATE_MODELS = [
 class AIService:
     CANDIDATE_MODELS = CANDIDATE_MODELS
 
-    def __init__(self, api_key: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None, cloud_store: Any = None):
         self.api_key = api_key or os.getenv("GEMINI_API_KEY", "")
         self.api_keys = [
             k for k in [
@@ -795,14 +1360,50 @@ class AIService:
         self.models = CANDIDATE_MODELS
         self.last_model_used: str = CANDIDATE_MODELS[0]
         self.circuit_breaker = llm_circuit_breaker
+        self.cloud_store = cloud_store
+
+    async def _retrieve_pyq_exemplars(
+        self,
+        query: str,
+        course: str = "CA",
+        level: str = "Inter",
+        cloud_store: Any = None,
+        top_k: int = 2,
+    ) -> List[Dict[str, Any]]:
+        """
+        Safe, non-blocking dual-retrieval hook pulling top_k=2 formatting exemplars
+        from `v2-ca-inter-pyq` while keeping Study Material (`v2-ca-inter`) as the
+        primary legal/accounting authority. Skips silently if `v2-ca-inter-pyq` is empty.
+        """
+        store = cloud_store or self.cloud_store
+        if not store or not query or not query.strip():
+            return []
+        try:
+            if not store.is_ready():
+                return []
+        except Exception:
+            return []
+
+        base_ns = syllabus.namespace(course, level)
+        pyq_ns = f"{base_ns}-pyq" if base_ns.startswith("v2-") else f"v2-{base_ns}-pyq"
+        try:
+            matches = await asyncio.wait_for(
+                store.query(query_text=query[:1000], namespace=pyq_ns, top_k=top_k),
+                timeout=2.0,
+            )
+            return [m for m in (matches or []) if (m.get("content") or m.get("text"))][:top_k]
+        except Exception as pyq_err:
+            logger.debug("PYQ dual-retrieval skipped silently", namespace=pyq_ns, error=str(pyq_err))
+            return []
 
     def prepare_extractive_units(self, context_chunks: List[Dict[str, Any]]) -> Tuple[str, Dict[str, str], Dict[str, Dict[str, Any]]]:
-        """Segments chunks into atomic units with source citations."""
+        """Segments sanitized & merged chunks into atomic units with source citations."""
+        clean_chunks = sanitize_and_merge_chunks(context_chunks)
         unit_map: Dict[str, str] = {}
         chunk_meta_map: Dict[str, Dict[str, Any]] = {}
         prompt_sections: List[str] = []
 
-        for c_idx, c in enumerate(context_chunks, start=1):
+        for c_idx, c in enumerate(clean_chunks, start=1):
             content = c.get("content") or c.get("text") or ""
             doc_name = c.get("doc_name") or ""
             section = c.get("section") or c.get("section_or_standard") or ""
@@ -830,9 +1431,8 @@ class AIService:
         chunk_meta_map: Dict[str, Dict[str, Any]]
     ) -> str:
         """
-        Renders Section 1 deterministically straight from selected raw chunk units.
-        Preserves original sentences, words, bullet points (♦, •), and tables verbatim.
-        Renders exact citation footer from selected chunks' actual metadata.
+        Renders verbatim study-material block from selected sanitized chunk units
+        with exact PDF and page citations.
         """
         if not selected_ids:
             return ""
@@ -840,7 +1440,6 @@ class AIService:
         rendered_units = [unit_map[uid] for uid in selected_ids if uid in unit_map]
         content_body = "\n\n".join(rendered_units)
 
-        # Build citation footer directly from selected chunks' actual metadata
         selected_chunk_keys: List[str] = []
         for uid in selected_ids:
             ck = uid.split(".")[0]
@@ -878,10 +1477,7 @@ class AIService:
                     if m:
                         ps = m.group(1)
                         pe = m.group(2)
-                        if pe and pe != ps:
-                            page_str = f"Pages {ps}–{pe}"
-                        else:
-                            page_str = f"Page {ps}"
+                        page_str = f"Pages {ps}–{pe}" if (pe and pe != ps) else f"Page {ps}"
 
             if doc_name and page_str:
                 citations.append(f"{doc_name}, {page_str}")
@@ -895,8 +1491,8 @@ class AIService:
 
         footer = f"*(Source: {'; '.join(citations)})*" if citations else ""
         if footer:
-            return f"### Section 1 — Exact ICAI Study Material Provision\n\n{content_body}\n\n{footer}"
-        return f"### Section 1 — Exact ICAI Study Material Provision\n\n{content_body}"
+            return f"### Exact ICAI Study Material Provision\n\n{content_body}\n\n{footer}"
+        return f"### Exact ICAI Study Material Provision\n\n{content_body}"
 
     def set_api_key(self, key: str):
         self.api_key = key.strip()
@@ -904,8 +1500,209 @@ class AIService:
     def has_api_key(self) -> bool:
         return bool(self.api_key and len(self.api_key) > 10)
 
+    async def _vision_extract_and_classify(
+        self,
+        images: List[Dict[str, str]],
+        filename: str = "",
+    ) -> Dict[str, Any]:
+        """Fast Gemini multimodal structured JSON pre-pass for images and scanned PDFs."""
+        if not images:
+            return {"doc_type": "unreadable", "extracted_text": "", "questions": []}
+
+        if not self.has_api_key():
+            return {"doc_type": "unreadable", "extracted_text": "", "questions": []}
+
+        prompt = (
+            "Inspect the attached image(s)/scanned page(s) from a CA/CS/CMA student.\n"
+            "Classify the document and transcribe its content VERBATIM.\n"
+            "Output STRICT JSON ONLY matching this exact schema:\n"
+            "{\n"
+            '  "doc_type": "single_question" | "question_paper" | "student_answer_sheet" | "study_notes" | "unreadable",\n'
+            '  "extracted_text": "Full verbatim transcription including question numbers, sub-parts (a)/(b)/(i), '
+            'company/entity names, numerical figures, tables (in Markdown), and marks",\n'
+            '  "questions": ["individual split question strings if multiple questions exist, else [] or [single question]"]\n'
+            "}\n"
+            "Rules:\n"
+            "1. Use 'single_question' for one exam/homework question or case study.\n"
+            "2. Use 'question_paper' if there are 2 or more distinct questions/sub-questions.\n"
+            "3. Use 'student_answer_sheet' ONLY when the image shows a student's own written/typed answer attempt to be graded.\n"
+            "4. Use 'study_notes' for textbook pages, notes, formulas, or slides.\n"
+            "5. Use 'unreadable' ONLY if blurry, blank, cropped, or illegible."
+        )
+        sys_inst = "You are a precise OCR & academic document classifier. Output strictly valid JSON only."
+        try:
+            raw = await self._call_llm(
+                prompt=prompt,
+                images=images,
+                system_instruction=sys_inst,
+                max_tokens=3072,
+                json_mode=True,
+            )
+            clean_str = (raw or "").strip()
+            if clean_str.startswith("```json"):
+                clean_str = clean_str[7:]
+            elif clean_str.startswith("```"):
+                clean_str = clean_str[3:]
+            if clean_str.endswith("```"):
+                clean_str = clean_str[:-3]
+            clean_str = clean_str.strip()
+
+            try:
+                parsed = json.loads(clean_str)
+            except Exception:
+                # Graceful fallback if mocked/non-JSON plain text was returned
+                fallback_cls = classify_extracted_document_text(raw)
+                return fallback_cls
+
+            doc_type = str(parsed.get("doc_type", "")).strip().lower()
+            extracted_text = str(parsed.get("extracted_text", "") or "").strip()
+            raw_qs = parsed.get("questions") or []
+            questions = [str(q).strip() for q in raw_qs if str(q).strip()] if isinstance(raw_qs, list) else []
+
+            if doc_type not in DOC_TYPES:
+                doc_type = classify_extracted_document_text(extracted_text)["doc_type"]
+
+            if doc_type == "unreadable" or not extracted_text:
+                return {"doc_type": "unreadable", "extracted_text": "", "questions": []}
+
+            if len(questions) < 2:
+                auto_split = split_test_paper_questions(extracted_text, max_questions=10)
+                if len(auto_split) >= 2:
+                    questions = auto_split
+            if len(questions) >= 2 and doc_type == "single_question":
+                doc_type = "question_paper"
+            elif doc_type == "single_question" and not questions:
+                questions = [extracted_text]
+
+            return {
+                "doc_type": doc_type,
+                "extracted_text": extracted_text,
+                "questions": questions[:10],
+            }
+        except Exception as err:
+            logger.error("Attachment vision extraction error", filename=filename, error=str(err))
+            return {"doc_type": "unreadable", "extracted_text": "", "questions": []}
+
+    async def extract_and_classify_attachment(
+        self,
+        file_bytes: bytes,
+        filename: str = "",
+        mime_type: str = "",
+    ) -> Dict[str, Any]:
+        """
+        Unified Read-Before-RAG pipeline for images, PDFs (digital & scanned), DOCX, and TXT.
+        Always executes before Pinecone/FTS retrieval.
+        """
+        fname = (filename or "").strip()
+        ext = os.path.splitext(fname)[1].lstrip(".").lower()
+        m_low = (mime_type or "").split(";")[0].strip().lower()
+        if m_low == "image/jpg":
+            m_low = "image/jpeg"
+
+        if not file_bytes:
+            return {
+                "doc_type": "unreadable",
+                "extracted_text": "",
+                "questions": [],
+                "images": [],
+                "file_kind": ext or "unknown",
+                "filename": fname,
+            }
+
+        # 1. Plain Text (.txt)
+        if ext == "txt" or m_low == "text/plain":
+            try:
+                text = file_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = file_bytes.decode("latin-1", errors="replace")
+            classified = classify_extracted_document_text(text[:50000])
+            classified["images"] = []
+            classified["file_kind"] = "txt"
+            classified["filename"] = fname
+            return classified
+
+        # 2. DOCX (.docx)
+        if ext == "docx" or "wordprocessingml" in m_low:
+            text = extract_docx_text(file_bytes)
+            classified = classify_extracted_document_text(text[:50000])
+            classified["images"] = []
+            classified["file_kind"] = "docx"
+            classified["filename"] = fname
+            return classified
+
+        # 3. PDF (.pdf) — Digital text extraction with scanned-PDF vision fallback
+        if ext == "pdf" or m_low == "application/pdf":
+            page_texts: List[str] = []
+            scanned_images: List[Dict[str, str]] = []
+            page_count = 0
+            try:
+                doc = pymupdf.open(stream=file_bytes, filetype="pdf")
+                try:
+                    page_count = len(doc)
+                    for idx in range(min(page_count, 25)):
+                        txt = doc[idx].get_text("text") or ""
+                        if txt.strip():
+                            page_texts.append(txt.strip())
+
+                    combined_text = "\n\n".join(page_texts).strip()
+                    alpha_count = len(re.findall(r"[A-Za-z0-9]", combined_text))
+                    min_expected_alpha = max(30, 20 * min(max(page_count, 1), 5))
+
+                    if alpha_count < min_expected_alpha:
+                        # Scanned / image-only PDF: render pages as PNG for Gemini multimodal vision
+                        matrix = pymupdf.Matrix(1.8, 1.8)
+                        for idx in range(min(page_count, 6)):
+                            pix = doc[idx].get_pixmap(matrix=matrix, alpha=False)
+                            png_b64 = base64.b64encode(pix.tobytes("png")).decode("utf-8")
+                            scanned_images.append({"mime_type": "image/png", "data": png_b64})
+                finally:
+                    doc.close()
+            except Exception as pdf_err:
+                logger.warning("Attachment PDF parse notice", filename=fname, error=str(pdf_err))
+                return {
+                    "doc_type": "unreadable",
+                    "extracted_text": "",
+                    "questions": [],
+                    "images": [],
+                    "file_kind": "pdf",
+                    "filename": fname,
+                }
+
+            if scanned_images:
+                res = await self._vision_extract_and_classify(scanned_images, filename=fname)
+                res["images"] = scanned_images if res["doc_type"] != "unreadable" else []
+                res["file_kind"] = "pdf"
+                res["filename"] = fname
+                return res
+
+            classified = classify_extracted_document_text("\n\n".join(page_texts)[:50000])
+            classified["images"] = []
+            classified["file_kind"] = "pdf"
+            classified["filename"] = fname
+            return classified
+
+        # 4. Images (png, jpg, jpeg, webp, etc.)
+        if ext in ("png", "jpg", "jpeg", "webp") or m_low.startswith("image/"):
+            norm_mime = m_low if m_low.startswith("image/") else f"image/{'jpeg' if ext in ('jpg', 'jpeg') else (ext or 'png')}"
+            b64_img = base64.b64encode(file_bytes).decode("utf-8")
+            img_list = [{"mime_type": norm_mime, "data": b64_img}]
+            res = await self._vision_extract_and_classify(img_list, filename=fname)
+            res["images"] = img_list if res["doc_type"] != "unreadable" else []
+            res["file_kind"] = "image"
+            res["filename"] = fname
+            return res
+
+        return {
+            "doc_type": "unreadable",
+            "extracted_text": "",
+            "questions": [],
+            "images": [],
+            "file_kind": ext or "unsupported",
+            "filename": fname,
+        }
+
     async def extract_question_from_image(self, image_base64: str, mime_type: str = "image/jpeg") -> str:
-        """Fast Gemini call to transcribe the question or problem from an image."""
+        """Backward-compatible wrapper returning plain extracted question text from a base64 image."""
         if not self.has_api_key():
             return ""
         prompt = "Extract and transcribe the main question, problem statement, or doubt shown in this image. Output only the plain text question without commentary."
@@ -917,8 +1714,23 @@ class AIService:
             logger.error("Image text extraction error", error=str(e))
             return ""
 
-    def _get_scenario_instructions(self, scenario: str, course: str, level: str, level_prefix: str, is_fallback: bool = False) -> str:
-        """Returns pedagogically tuned scenario instructions for the coaching persona."""
+    def _get_scenario_instructions(
+        self,
+        scenario: str,
+        course: str,
+        level: str,
+        level_prefix: str,
+        is_fallback: bool = False,
+        allow_tips: bool = False,
+        response_mode: str = "solver",
+    ) -> str:
+        """Returns pedagogically tuned scenario instructions matching May 2026 ICAI Suggested Answers."""
+        tips_rule = (
+            "- Include concise exam tips/strategy since the student explicitly asked for tips."
+            if allow_tips
+            else "- Omit all unsolicited exam advice, memorization frameworks, and study/revision tips."
+        )
+
         if scenario == "ANSWER_WRITING":
             return f"""{level_prefix}
 CURRENT SCENARIO: ANSWER-WRITING PRACTICE REQUEST
@@ -952,85 +1764,86 @@ CURRENT SCENARIO: HINT REQUEST
 3. DO NOT reveal the final answer, complete calculation, or entire conclusion. Give them just enough guidance to think and attempt.
 4. Conclude warmly: "Give that a thought and try taking the next step! What do you get?"
 """
-        elif scenario == "SOLUTION_REQUEST":
-            if is_fallback:
-                return f"""{level_prefix}
-CURRENT SCENARIO: STUDENT ASKS FOR THE ANSWER / SOLUTION (GENERAL KNOWLEDGE)
-1. The student is specifically asking for the solution, model answer, or working notes for the question discussed.
-2. Provide the complete, comprehensive, and definitive model solution in ONE response.
-3. Omit '### Section 1' and '### Section 2' headers. Provide an authoritative, unified model answer.
-4. Use clean business math notation (no raw LaTeX: use ×, ÷, ₹, +, -).
+        elif scenario == "STUDENT_SUBMISSION" or response_mode == "evaluator":
+            return f"""{level_prefix}
+CURRENT SCENARIO: ICAI ANSWER EVALUATOR MODE (STUDENT ANSWER SHEET / ATTEMPT)
+1. The student has submitted their own written answer, attempt, or answer sheet.
+2. Evaluate their attempt strictly against official ICAI examination evaluation standards and Study Material provisions.
+3. Structure your evaluation clearly with:
+   • **Student Evaluation & Score Card** (`Score Awarded: X / Total` and a Step-Wise Marks Breakdown table for Provisions & Sections, Application & Working Notes, and Conclusion & Presentation).
+   • **Matched ICAI Keywords & Provisions**: Exact statutory sections, legal phrases, and formulas correctly used.
+   • **Missing Mandatory ICAI Terms**: Critical provisions, sub-sections, time limits, penalties, or provisos omitted.
+   • **Suggested Model Answer**: Complete, crisp ICAI Suggested Answer in official exam style with exact citations (`*(Source: <pdf>, Page <n>)*`).
+{tips_rule}
 """
+        elif scenario == "SOLUTION_REQUEST":
             return f"""{level_prefix}
 CURRENT SCENARIO: STUDENT ASKS FOR THE ANSWER / SOLUTION
-1. The student is specifically asking for the solution, model answer, or working notes for the question discussed.
-2. Provide the complete, comprehensive, and definitive model solution in ONE response.
-3. Structure your response strictly in two distinct sections:
-
-### Section 1 — Exact ICAI Study Material Provision
-- Quote the exact statutory provisions, section/sub-section numbers, legal definitions, accounting standards, monetary limits, and time periods verbatim from the official study material.
-- Strictly PROHIBIT casual paraphrasing in Section 1. Retain the authoritative ICAI legal and technical phrasing.
-
-### Section 2 — Working Notes, Analysis & Practical Application
-- Provide complete step-by-step working notes, computations, case analysis, and conclusion.
-- Use clean business math notation (no raw LaTeX: use ×, ÷, ₹, +, -).
-"""
-        elif scenario == "STUDENT_SUBMISSION":
-            return f"""{level_prefix}
-CURRENT SCENARIO: STUDENT ANSWER EVALUATION
-1. The student has submitted their written answer, attempt, or answer sheet.
-2. Evaluate their attempt strictly against official ICAI examination evaluation standards.
-3. Provide:
-   • Score Awarded out of total marks (e.g. 7.5 / 10).
-   • Step-Wise Marks Breakdown (Provisions & Sections, Application & Working, Conclusion & Presentation).
-   • **Matched ICAI Keywords & Provisions**: Exact statutory sections, legal phrases, and formulas correctly identified.
-   • **Missing Mandatory ICAI Terms**: Critical statutory provisions, sub-sections, time limits, penalties, or provisos omitted from their answer.
-   • **Suggested Model Answer**: The complete, authoritative answer built using exact study material wording.
-4. Keep the feedback rigorous, constructive, and actionable for exam scoring.
+1. Provide ONE crisp, complete, authoritative ICAI Suggested Answer in ONE response matching May 2026 ICAI presentation style.
+2. Weave entity names, facts, and statutory provisions cleanly together (Provision/SA -> Analysis & Application to Facts -> Conclusion, or Working Notes -> Statement/Computation Table).
+3. Use clean business math notation (×, ÷, ₹, +, -; NO raw LaTeX).
+4. Provide only the clean Suggested Answer without any grading/scoring block or raw excerpt dump.
+{tips_rule}
 """
         elif scenario == "GENERAL_CONVERSATION":
             return f"""{level_prefix}
 CURRENT SCENARIO: FRIENDLY CONVERSATION & STUDY MENTORSHIP
 Talk naturally, warmly, and empathetically like a trusted friend and senior mentor.
-Never sound like a stiff robot or use canned corporate templates. Be encouraging and provide practical, actionable study guidance.
+Be concise, encouraging, and directly helpful.
 """
-        else: # CONCEPT_DOUBT
-            if is_fallback:
-                return f"""{level_prefix}
-COMPLETENESS (STRICT): Give the complete answer in ONE response. Never ask a clarifying question and never end with an offer to continue. If the question is ambiguous, state one assumption in a line and answer fully.
-CURRENT SCENARIO: CONCEPT / EXAM DOUBT RESOLUTION (GENERAL KNOWLEDGE FALLBACK)
-- Provide a direct, authoritative, and comprehensive faculty explanation.
-- STRICTLY DO NOT OUTPUT '### Section 1' or '### Section 2' headers (omit all Section headers entirely).
-- Use clear paragraphs and bullet points for statutory provisions, legal rules, and case laws.
-- Highlight key exam pitfall traps, common student mistakes, or examiner tips where applicable.
-"""
+        else:
+            mode_title = "DIRECT ICAI CONCEPT EXPLANATION" if response_mode == "concept" else "ICAI EXAM SOLVER MODE"
             return f"""{level_prefix}
-COMPLETENESS (STRICT): Give the complete answer in ONE response. Never ask a clarifying question and never end with an offer to continue. If the question is ambiguous, state one assumption in a line and answer fully.
-CURRENT SCENARIO: CONCEPT / EXAM DOUBT RESOLUTION
-Structure your response strictly in two distinct sections:
-
-### Section 1 — Exact ICAI Study Material Provision
-- Quote the exact statutory provisions, sections, sub-sections, clauses, provisos, rules, accounting standards, monetary limits, time thresholds, or definitions verbatim from the official study material excerpts.
-- Strictly PROHIBIT casual paraphrasing in Section 1. Retain the authoritative legal and accounting formulation.
-- Cite the section, rule, or source document page where available.
-
-### Section 2 — Simple Explanation & Exam Guidance
-- Explain the provision clearly, step-by-step, in student-friendly language strictly consistent with Section 1.
-- For practical/numerical problems, show step-by-step Working Notes from start to final answer using clean commerce math notation (no raw LaTeX: use ×, ÷, ₹, +, -).
-- Highlight key exam pitfall traps, common student mistakes, or examiner tips.
+COMPLETENESS (STRICT): Give the complete answer in ONE response. Never ask a clarifying question and never end with an offer to continue.
+CURRENT SCENARIO: {mode_title}
+- Deliver ONE crisp, direct, exam-ready ICAI answer following the May 2026 Suggested Answer style matching the question:
+  • Law / Audit Case Study -> **Applicable Provision / SA**, **Analysis & Application to Facts** (weaving the exact entity names, amounts, and facts directly into the reasoning), and **Conclusion**.
+  • Direct Descriptive Theory -> Crisp ICAI technical keywords + structured numbered/lettered bullets.
+  • Accounting / Costing Practical -> **Working Notes** followed by clean **Statement / Journal Entries / Ledger** Markdown table.
+  • Taxation / FM Computation -> Structured **Computation Table** + inline statutory explanatory notes.
+- Omit all grading/scoring sections and raw excerpt dumps unless explicitly requested.
+{tips_rule}
 """
 
     def _format_history_text(self, history: Optional[List[Dict[str, Any]]]) -> str:
-        """Formats the last 6 conversation turns for prompt injection."""
+        """Formats recent conversation turns (including any persisted attachment extracted_text) for prompt injection."""
         if not history:
             return ""
         history_text = "\n[Recent Conversation History]:\n"
         for h in history[-6:]:
             role_label = "Student" if h.get("role") in ("user", "student") else "Coach"
-            msg_body = h.get("text") or h.get("content") or ""
+            msg_body = (h.get("text") or h.get("content") or "").strip()
+            att_text = (h.get("extracted_text") or h.get("attachment_text") or "").strip()
+            if att_text and att_text not in msg_body:
+                att_label = h.get("doc_type") or "attachment"
+                combined = f"[Uploaded {att_label} content]:\n{att_text[:4000]}"
+                if msg_body:
+                    combined += f"\n[Student note]: {msg_body}"
+                msg_body = combined
             if msg_body:
                 history_text += f"{role_label}: {msg_body}\n"
         return history_text + "\n"
+
+    def _format_clean_excerpts(self, context_chunks: List[Dict[str, Any]]) -> str:
+        """Sanitizes, sorts/merges adjacent chunks from the same PDF, and formats citations cleanly."""
+        merged = sanitize_and_merge_chunks(context_chunks)
+        parts: List[str] = []
+        for idx, c in enumerate(merged, start=1):
+            doc_name = (c.get("doc_name") or "ICAI Study Material").strip()
+            p_start = c.get("page_start")
+            p_end = c.get("page_end")
+            if p_start and p_end and str(p_start) != str(p_end):
+                p_lbl = f"Pages {p_start}-{p_end}"
+            elif p_start:
+                p_lbl = f"Page {p_start}"
+            else:
+                p_lbl = (c.get("section") or "").strip()
+            sec_lbl = (c.get("section_or_standard") or c.get("section") or "").strip()
+            header = f"--- Excerpt {idx} (Source: {doc_name}" + (f", {p_lbl}" if p_lbl else "") + (f" | {sec_lbl}" if sec_lbl else "") + ") ---"
+            body = (c.get("content") or c.get("text") or "").strip()
+            if body:
+                parts.append(f"{header}\n{body}")
+        return "\n\n".join(parts)
 
     async def _select_and_render_section_1(
         self,
@@ -1039,7 +1852,7 @@ Structure your response strictly in two distinct sections:
         history_text: str,
         images: List[Dict[str, str]],
     ) -> Tuple[str, str, List[str]]:
-        """Runs extractive unit selection (Call 1) and renders deterministic verbatim Section 1."""
+        """Runs extractive unit selection only when the student explicitly requests exact/verbatim wording."""
         units_prompt_text, unit_map, chunk_meta_map = self.prepare_extractive_units(context_chunks)
         available_ids = list(unit_map.keys())
 
@@ -1051,7 +1864,7 @@ Output strictly valid JSON with this schema:
   "missing_aspects": ""
 }
 CRITICAL RULES:
-1. Select all units needed to provide a complete, authoritative exam answer (include introductory rationale, all relevant bullet points, definitions, conditions, or table rows).
+1. Select all units needed to provide a complete, authoritative exam answer.
 2. Do NOT summarize, rewrite, or paraphrase. Only output the exact unit IDs from the provided text.
 3. If the excerpts do not contain any relevant information to answer the question, return {"selected_units": [], "missing_aspects": "NOT_IN_MATERIAL"}.
 """
@@ -1092,6 +1905,60 @@ Student Query:
         )
         return clean_student_reply(section_1_text), missing_aspects, selected_ids
 
+    def _build_icai_answer_prompts(
+        self,
+        user_query: str,
+        context_chunks: List[Dict[str, Any]],
+        scenario_instructions: str,
+        course: str,
+        level: str,
+        history_text: str,
+        doc_type: str = "",
+        pyq_exemplars: Optional[List[Dict[str, Any]]] = None,
+        allow_tips: bool = False,
+        response_mode: str = "solver",
+    ) -> Tuple[str, str]:
+        """Builds unified single-pass grounded ICAI Suggested Answer prompt using sanitized Study Material + May 2026 blueprints."""
+        excerpts_str = self._format_clean_excerpts(context_chunks)
+        subj_hint = next((c.get("subject", "") for c in context_chunks if c.get("subject")), "")
+        blueprint_block = icai_pyq_exemplars.format_exemplars_for_prompt(
+            query=user_query,
+            subject=subj_hint,
+            doc_type=doc_type,
+            retrieved_pyq_chunks=pyq_exemplars,
+        )
+
+        tips_directive = (
+            "- Include brief exam tips ONLY if directly answering the student's explicit request for tips."
+            if allow_tips
+            else "- Omit all unsolicited exam advice, memorization frameworks, and study/revision tips."
+        )
+        score_card_directive = (
+            "- Provide the Student Evaluation & Score Card, matched keywords, missing mandatory terms, and corrected model answer."
+            if response_mode == "evaluator"
+            else "- Deliver ONLY the direct Suggested Answer or concept explanation without any grading or scoring block."
+        )
+
+        sys_inst = f"""{SYSTEM_PROMPT}
+
+{scenario_instructions}
+
+GROUNDED ANSWER DIRECTIVES ({course} {level}):
+1. Primary legal, statutory, tax, auditing, and accounting authority MUST come strictly from the [Official ICAI Study Material Excerpts] below.
+2. Follow the matching [ICAI MAY 2026 SUGGESTED ANSWER FORMATTING BLUEPRINTS] style strictly for structure and presentation (NEVER copy facts/numbers from blueprints into the student's question).
+3. Deliver ONE crisp, exam-ready ICAI answer. Weave any company/entity names, dates, and numerical figures from the question directly into your analysis and working notes.
+4. End with exact source citations from the Study Material Excerpts in the format `*(Source: <pdf>, Page <n>)*` (or `*(Source: <pdf>, Pages <n>-<m>)*`).
+5. {score_card_directive}
+6. {tips_directive}
+7. If the provided Study Material Excerpts are completely unrelated to the question, output ONLY the exact token `NOT_IN_MATERIAL`.
+"""
+        prompt_txt = (
+            f"{history_text}[Official ICAI Study Material Excerpts]:\n{excerpts_str}\n\n"
+            f"{blueprint_block}\n\n"
+            f"Student Question / Request:\n{user_query}\n"
+        )
+        return sys_inst, prompt_txt
+
     def _build_section2_prompts(
         self,
         user_query: str,
@@ -1099,22 +1966,15 @@ Student Query:
         missing_aspects: str,
         scenario_instructions: str,
     ) -> Tuple[str, str]:
-        """Builds system_instruction and prompt for Section 2 generation."""
+        """Builds concise follow-on application/explanation prompt when explicit verbatim block was requested."""
         call2_system = f"""{SYSTEM_PROMPT}
 
 {scenario_instructions}
 
-SECTION 2 GENERATION DIRECTIVES:
-1. You are strictly generating Section 2 (Simple Explanation & Exam Guidance).
-2. Start IMMEDIATELY with the header:
-   ### Section 2 — Simple Explanation & Exam Guidance
-3. STRICTLY DO NOT output '### Section 1' or repeat Section 1. Section 1 has already been provided.
-4. Deliver a student-friendly explanation strictly derived from and consistent with Section 1.
-5. For descriptive / theory questions: Provide practical memory tips, keyword highlights, or mnemonics to help the student score full marks in the exam.
-6. For practical / numerical questions: Show step-by-step working notes using clean commerce notation (×, ÷, ₹, +, -).
-7. If missing aspects were noted ('{missing_aspects}'), add a clear:
-   **Coverage Note**: [Explain any peripheral aspect].
-8. NEVER repeat or re-quote Section 1 verbatim in Section 2.
+APPLICATION & EXPLANATION DIRECTIVES:
+1. The exact verbatim provision has already been rendered above. Start directly with `### Application & Explanation` (do NOT repeat the verbatim provision word-for-word).
+2. Deliver a crisp explanation, case-fact application, or step-by-step working notes strictly consistent with the verbatim provision.
+3. If missing aspects were noted ('{missing_aspects}'), add a brief `**Coverage Note**: ...`.
 """
         call2_prompt = f"""[Exact ICAI Study Material Provision Selected]:
 {section_1_text}
@@ -1132,11 +1992,23 @@ Student Query:
         course: str,
         level: str,
         history_text: str,
+        pyq_exemplars: Optional[List[Dict[str, Any]]] = None,
+        allow_tips: bool = False,
     ) -> Tuple[str, str]:
         """Builds system_instruction and prompt for complete multi-question test-paper solving."""
         q_list = sub_questions if sub_questions else [user_query]
         numbered_qs = "\n".join(f"{i}. {q}" for i, q in enumerate(q_list, start=1))
         grouped_context = format_grouped_paper_context(context_chunks or [], q_list)
+        blueprint_block = icai_pyq_exemplars.format_exemplars_for_prompt(
+            query=user_query,
+            doc_type="question_paper",
+            retrieved_pyq_chunks=pyq_exemplars,
+        )
+        tips_rule = (
+            ""
+            if allow_tips
+            else "5. Deliver strictly the exam-ready Suggested Answers—omit unsolicited study tips, memorization frameworks, and grading/scoring sections.\n"
+        )
 
         system_inst = f"""{SYSTEM_PROMPT}
 
@@ -1147,22 +2019,25 @@ CURRENT SCENARIO: FULL TEST-PAPER / MULTI-QUESTION SOLVER (MANDATORY COMPLETENES
 2. NEVER skip any question or sub-part, NEVER merge distinct questions, and NEVER write "similarly", "as above", or "left to the student".
 3. For EACH question:
    - Start with a clear heading matching the question number/sub-part (e.g., `### Question 1` or `### Q1(a)`).
-   - Quote the exact statutory provision, section/sub-section number, accounting/auditing standard, monetary limit, or formula verbatim from the retrieved ICAI excerpts below, including exact PDF filename and page citations (e.g., `*(Source: filename.pdf, Page X)*`).
-   - Follow with complete step-by-step working notes, practical application, and final conclusion using clean business notation (×, ÷, ₹, +, -; NO raw LaTeX).
-4. If retrieved excerpts do not cover one specific sub-question, explicitly state for THAT sub-question only that no matching excerpt was retrieved and provide a complete standard {course} {level} syllabus solution — never omit the rest of the paper.
-"""
+   - Follow the matching May 2026 ICAI Suggested Answer style (Provision -> Application to Facts -> Conclusion, or Working Notes -> Statement/Computation Table).
+   - Ground provisions in the retrieved Study Material excerpts and end each answer with exact citations (`*(Source: filename.pdf, Page X)*`).
+   - Use clean business notation (×, ÷, ₹, +, -; NO raw LaTeX).
+4. If retrieved excerpts do not cover one specific sub-question, state briefly for THAT sub-question only that no matching excerpt was retrieved and provide a complete standard {course} {level} syllabus solution — never omit the rest of the paper.
+{tips_rule}"""
         if grouped_context:
             prompt = (
                 f"{history_text}[Questions to Answer Completely in Order ({len(q_list)} total)]:\n"
                 f"{numbered_qs}\n\n"
                 f"[Retrieved ICAI Study Material Context Grouped by Question]:\n"
                 f"{grouped_context}\n\n"
+                f"{blueprint_block}\n\n"
                 f"Full Student Prompt:\n{user_query}\n"
             )
         else:
             prompt = (
                 f"{history_text}[Questions to Answer Completely in Order ({len(q_list)} total)]:\n"
                 f"{numbered_qs}\n\n"
+                f"{blueprint_block}\n\n"
                 f"Full Student Prompt:\n{user_query}\n"
             )
         return system_inst, prompt
@@ -1176,27 +2051,10 @@ CURRENT SCENARIO: FULL TEST-PAPER / MULTI-QUESTION SOLVER (MANDATORY COMPLETENES
         course: str,
         level: str,
         history_text: str,
+        allow_tips: bool = False,
     ) -> Tuple[str, str]:
-        """Builds flexible ChatGPT-like coaching prompts grounded in history and ICAI excerpts."""
-        excerpts_str = ""
-        if context_chunks:
-            parts = []
-            for idx, c in enumerate(context_chunks, start=1):
-                doc_name = c.get("doc_name") or "ICAI Study Material"
-                p_start = c.get("page_start")
-                p_end = c.get("page_end")
-                p_lbl = (
-                    f"Pages {p_start}-{p_end}"
-                    if p_start and p_end and str(p_start) != str(p_end)
-                    else (f"Page {p_start}" if p_start else (c.get("section") or ""))
-                )
-                sec_lbl = c.get("section_or_standard") or c.get("section") or ""
-                parts.append(
-                    f"--- Excerpt {idx} ({doc_name}, {p_lbl}"
-                    + (f" | {sec_lbl}" if sec_lbl else "")
-                    + f") ---\n{(c.get('content') or c.get('text') or '').strip()}"
-                )
-            excerpts_str = "\n\n".join(parts)
+        """Builds flexible ChatGPT-like coaching prompts grounded in history and sanitized ICAI excerpts."""
+        excerpts_str = self._format_clean_excerpts(context_chunks) if context_chunks else ""
 
         if scenario in ("PRACTICE", "ANSWER_WRITING", "HINT_REQUEST"):
             extra_rules = (
@@ -1206,13 +2064,14 @@ CURRENT SCENARIO: FULL TEST-PAPER / MULTI-QUESTION SOLVER (MANDATORY COMPLETENES
                 "- Follow up warmly and naturally like a friend, asking if the student wants to attempt it or wants hints/model answers.\n"
             )
         else:
+            tips_line = "" if allow_tips else "- Omit unsolicited exam advice, revision tips, and grading/scoring blocks unless explicitly requested.\n"
             extra_rules = (
                 "COACHING & FOLLOW-UP DIRECTIVES (CONVERSATIONAL FLEXIBILITY):\n"
-                "- Respond naturally, warmly, and flexibly like ChatGPT (simplified explanations, structured revision notes, bullet points, mnemonics, or comparisons as requested).\n"
-                "- Do NOT force rigid Section 1 / Section 2 headers unless the student explicitly asked for them.\n"
-                "- Stay strictly consistent with and grounded in the conversation history and retrieved ICAI study material excerpts below.\n"
-                "- Preserve exact statutory section numbers, limits, time periods, and formulas with source/page citations where helpful.\n"
+                "- Respond directly and flexibly as requested (e.g., simplified explanation, table comparison, targeted sub-part answer, or concise notes).\n"
+                "- Stay strictly consistent with and grounded in the conversation history (including any uploaded file text) and retrieved ICAI study material excerpts below.\n"
+                "- Preserve exact statutory section numbers, limits, time periods, and formulas with source/page citations (`*(Source: <pdf>, Page <n>)*`) where applicable.\n"
                 "- Use clean business math notation (×, ÷, ₹, +, -; NO raw LaTeX).\n"
+                f"{tips_line}"
             )
 
         system_inst = f"""{SYSTEM_PROMPT}
@@ -1240,12 +2099,13 @@ CURRENT SCENARIO: FULL TEST-PAPER / MULTI-QUESTION SOLVER (MANDATORY COMPLETENES
         level: str = "Inter",
         history: Optional[List[Dict[str, Any]]] = None,
         route_info: Optional[Dict[str, Any]] = None,
+        images_list: Optional[List[Dict[str, str]]] = None,
+        pyq_exemplars: Optional[List[Dict[str, Any]]] = None,
+        cloud_store: Any = None,
     ) -> Dict[str, Any]:
         """
-        Level-aware answer generation with query routing:
-        - single: Verbatim Section 1 + coaching Section 2 (or fallback if NOT_IN_MATERIAL)
-        - multi_paper: Concurrent multi-question solver answering every sub-part in order
-        - coach_followup: Natural conversational coaching grounded in history & ICAI excerpts
+        Level-aware answer generation with query routing, chunk sanitization/merging,
+        May 2026 PYQ formatting blueprints, and zero-cutoff continuation.
         """
         if not self.has_api_key():
             raise Exception("GEMINI_API_KEY is not configured.")
@@ -1262,16 +2122,38 @@ CURRENT SCENARIO: FULL TEST-PAPER / MULTI-QUESTION SOLVER (MANDATORY COMPLETENES
             }
 
         history_text = self._format_history_text(history)
-        images = [{"mime_type": mime_type, "data": image_base64}] if image_base64 else []
-        user_query = message.strip() if message else "Please evaluate this student submission."
+        images = list(images_list) if images_list else ([{"mime_type": mime_type, "data": image_base64}] if image_base64 else [])
+        user_query = (message or "").strip() or "Please solve or evaluate the attached file."
 
-        route = route_info or classify_query_route(user_query, history=history, has_image=bool(image_base64))
+        route = route_info or classify_query_route(user_query, history=history, has_image=bool(images))
         query_mode = route.get("mode", "single")
-        scenario = route.get("scenario") or detect_interaction_scenario(user_query, history=history, has_image=bool(image_base64))
+        scenario = route.get("scenario") or detect_interaction_scenario(
+            user_query,
+            history=history,
+            has_image=bool(images),
+            doc_type=route.get("doc_type") or None,
+        )
+        response_mode = route.get("response_mode") or ("evaluator" if scenario == "STUDENT_SUBMISSION" else "solver")
+        wants_verbatim = bool(route.get("wants_verbatim", False))
+        allow_tips = bool(route.get("allow_tips", False))
+        allow_score_card = bool(route.get("allow_score_card", False) or response_mode == "evaluator")
         max_tokens = int(route.get("max_tokens") or select_max_output_tokens(user_query, query_mode=query_mode, scenario=scenario))
 
         level_prefix = f"STUDENT LEVEL: The student is preparing for {course} {level}. Answer strictly within this level's syllabus, depth and exam pattern. Do not use concepts from higher levels unless asked."
-        scenario_instructions = self._get_scenario_instructions(scenario, course, level, level_prefix)
+        scenario_instructions = self._get_scenario_instructions(
+            scenario,
+            course,
+            level,
+            level_prefix,
+            allow_tips=allow_tips,
+            response_mode=response_mode,
+        )
+
+        # Dual-retrieval hook for formatting exemplars (non-blocking; skips silently if empty)
+        if pyq_exemplars is None and (cloud_store or self.cloud_store):
+            pyq_exemplars = await self._retrieve_pyq_exemplars(
+                user_query, course=course, level=level, cloud_store=cloud_store
+            )
 
         # 1. Explicit internet research
         if is_forced_internet_query(user_query):
@@ -1293,7 +2175,6 @@ INTERNET RESEARCH RULES:
 - The student query specifically requested online research or recent external updates.
 - Synthesize an authoritative faculty response using the live web research findings below combined with standard {course} {level} statutory provisions.
 - Complete answers in ONE response. Do NOT include phrases like 'according to web search' or 'online results say'.
-- State legal sections, notifications, or practical rules clearly first; exam guidance at the very end.
 """
                 internet_prompt = f"""{history_text}[Live Internet Research Findings]:
 {web_excerpts}
@@ -1309,7 +2190,7 @@ Student Query:
                         max_tokens=8192,
                     )
                     return {
-                        "reply": clean_student_reply(raw_reply),
+                        "reply": clean_student_reply(raw_reply, allow_tips=allow_tips, allow_score_card=allow_score_card),
                         "source": "internet",
                         "top_score": float(top_score),
                         "model_used": self.last_model_used,
@@ -1326,6 +2207,8 @@ Student Query:
                 course=course,
                 level=level,
                 history_text=history_text,
+                pyq_exemplars=pyq_exemplars,
+                allow_tips=allow_tips,
             )
             raw_reply = await self._call_llm(
                 prompt_txt,
@@ -1341,7 +2224,7 @@ Student Query:
                     "model_used": "circuit-breaker-tripped",
                 }
             return {
-                "reply": clean_student_reply(raw_reply),
+                "reply": clean_student_reply(raw_reply, allow_tips=allow_tips, allow_score_card=allow_score_card),
                 "source": "material" if context_chunks else "fallback",
                 "top_score": float(top_score),
                 "model_used": self.last_model_used,
@@ -1350,7 +2233,13 @@ Student Query:
         # 3. Follow-up / study-coach route
         if query_mode == "coach_followup":
             coach_scen_inst = self._get_scenario_instructions(
-                scenario, course, level, level_prefix, is_fallback=not bool(context_chunks)
+                scenario,
+                course,
+                level,
+                level_prefix,
+                is_fallback=not bool(context_chunks),
+                allow_tips=allow_tips,
+                response_mode=response_mode,
             )
             sys_inst, prompt_txt = self._build_coach_followup_prompts(
                 user_query=user_query,
@@ -1360,6 +2249,7 @@ Student Query:
                 course=course,
                 level=level,
                 history_text=history_text,
+                allow_tips=allow_tips,
             )
             raw_reply = await self._call_llm(
                 prompt_txt,
@@ -1375,68 +2265,107 @@ Student Query:
                     "model_used": "circuit-breaker-tripped",
                 }
             return {
-                "reply": clean_student_reply(raw_reply),
+                "reply": clean_student_reply(raw_reply, allow_tips=allow_tips, allow_score_card=allow_score_card),
                 "source": "material" if context_chunks else "fallback",
                 "top_score": float(top_score),
                 "model_used": self.last_model_used,
             }
 
-        # 4. Single PYQ / statutory query: existing verbatim Section 1 + coaching Section 2 pipeline
+        # 4. Single query with Study Material excerpts
         if context_chunks and len(context_chunks) > 0:
-            try:
-                section_1_text, missing_aspects, selected_ids = await self._select_and_render_section_1(
+            if wants_verbatim:
+                try:
+                    section_1_text, missing_aspects, selected_ids = await self._select_and_render_section_1(
+                        user_query=user_query,
+                        context_chunks=context_chunks,
+                        history_text=history_text,
+                        images=images,
+                    )
+                    call2_system, call2_prompt = self._build_section2_prompts(
+                        user_query=user_query,
+                        section_1_text=section_1_text,
+                        missing_aspects=missing_aspects,
+                        scenario_instructions=scenario_instructions,
+                    )
+                    raw_sec2 = await self._call_llm(
+                        prompt=call2_prompt,
+                        system_instruction=call2_system,
+                        max_tokens=max_tokens,
+                    )
+                    full_reply = f"{section_1_text}\n\n{raw_sec2.strip()}"
+                    retrieval_mode = "partial" if (missing_aspects and missing_aspects != "NOT_IN_MATERIAL") else "material"
+                    return {
+                        "reply": clean_student_reply(full_reply, allow_tips=allow_tips, allow_score_card=allow_score_card),
+                        "source": retrieval_mode,
+                        "top_score": float(top_score),
+                        "model_used": self.last_model_used,
+                        "selected_units": selected_ids,
+                    }
+                except Exception as e:
+                    if str(e) == "NOT_IN_MATERIAL":
+                        logger.info("Excerpts do not cover query, falling back to general knowledge")
+                    else:
+                        logger.warning("Extractive verbatim pipeline notice, falling back", error=str(e))
+            else:
+                sys_inst, prompt_txt = self._build_icai_answer_prompts(
                     user_query=user_query,
                     context_chunks=context_chunks,
-                    history_text=history_text,
-                    images=images,
-                )
-                call2_system, call2_prompt = self._build_section2_prompts(
-                    user_query=user_query,
-                    section_1_text=section_1_text,
-                    missing_aspects=missing_aspects,
                     scenario_instructions=scenario_instructions,
+                    course=course,
+                    level=level,
+                    history_text=history_text,
+                    doc_type=route.get("doc_type") or "",
+                    pyq_exemplars=pyq_exemplars,
+                    allow_tips=allow_tips,
+                    response_mode=response_mode,
                 )
-                raw_sec2 = await self._call_llm(
-                    prompt=call2_prompt,
-                    system_instruction=call2_system,
+                raw_reply = await self._call_llm(
+                    prompt=prompt_txt,
+                    images=images,
+                    system_instruction=sys_inst,
                     max_tokens=max_tokens,
                 )
-                clean_sec2 = raw_sec2.strip()
-                if "### Section 2" in clean_sec2:
-                    clean_sec2 = clean_sec2[clean_sec2.index("### Section 2"):].strip()
-                elif not clean_sec2.startswith("### Section 2"):
-                    clean_sec2 = f"### Section 2 — Simple Explanation & Exam Guidance\n\n{clean_sec2}"
+                if raw_reply == FALLBACK_DEMAND_MESSAGE or self.circuit_breaker.current_state == "open":
+                    return {
+                        "reply": FALLBACK_DEMAND_MESSAGE,
+                        "source": "circuit_breaker",
+                        "top_score": float(top_score),
+                        "model_used": "circuit-breaker-tripped",
+                    }
+                if (raw_reply or "").strip() != "NOT_IN_MATERIAL":
+                    return {
+                        "reply": clean_student_reply(raw_reply, allow_tips=allow_tips, allow_score_card=allow_score_card),
+                        "source": "material",
+                        "top_score": float(top_score),
+                        "model_used": self.last_model_used,
+                    }
 
-                full_reply = f"{section_1_text}\n\n{clean_sec2}"
-                retrieval_mode = "partial" if (missing_aspects and missing_aspects != "NOT_IN_MATERIAL") else "material"
-
-                return {
-                    "reply": clean_student_reply(full_reply),
-                    "source": retrieval_mode,
-                    "top_score": float(top_score),
-                    "model_used": self.last_model_used,
-                    "selected_units": selected_ids,
-                }
-            except Exception as e:
-                if str(e) == "NOT_IN_MATERIAL":
-                    logger.info("Excerpts do not cover query, falling back to general knowledge")
-                else:
-                    logger.warning("Extractive verbatim pipeline notice, falling back to general knowledge", error=str(e))
-
-        # STEP 2: General Knowledge Fallback
-        fallback_scenario_instructions = self._get_scenario_instructions(scenario, course, level, level_prefix, is_fallback=True)
+        # STEP 2: General Knowledge Fallback (single crisp ICAI answer, zero unsolicited sections)
+        fallback_scenario_instructions = self._get_scenario_instructions(
+            scenario,
+            course,
+            level,
+            level_prefix,
+            is_fallback=True,
+            allow_tips=allow_tips,
+            response_mode=response_mode,
+        )
+        blueprint_block = icai_pyq_exemplars.format_exemplars_for_prompt(
+            query=user_query,
+            doc_type=route.get("doc_type") or "",
+            retrieved_pyq_chunks=pyq_exemplars,
+        )
         general_system = f"""{SYSTEM_PROMPT}
 
 {fallback_scenario_instructions}
 
 GENERAL KNOWLEDGE RULES:
-- NO SECTION HEADERS (STRICT): When answering under GENERAL KNOWLEDGE RULES (fallback mode), do NOT output '### Section 1' or '### Section 2' headers. Provide a unified, direct, coherent faculty explanation.
-- Answer the student's doubt thoroughly, authoritatively, and completely in ONE response using standard {course} {level} statutory provisions and exam concepts.
-- Complete answers in ONE response: the student must never need to say 'continue' or re-ask.
-- Do NOT print any disclaimer or source text in the student-facing answer (the official fallback notice banner is injected by the system).
-- Never mention files, excerpts, retrieval, or sources in your response. Answer as an authoritative coach.
+- Provide ONE unified, exam-ready ICAI Suggested Answer using standard {course} {level} statutory provisions and May 2026 presentation formats.
+- Do NOT output '### Section 1' or '### Section 2' boilerplate headers or mention files, retrieval, or sources.
 """
-        general_prompt = f"""{history_text}Student Query:
+        general_prompt = f"""{history_text}{blueprint_block}
+
+Student Query:
 {user_query}
 """
         raw_reply = await self._call_llm(
@@ -1455,7 +2384,7 @@ GENERAL KNOWLEDGE RULES:
             }
 
         return {
-            "reply": clean_student_reply(raw_reply),
+            "reply": clean_student_reply(raw_reply, allow_tips=allow_tips, allow_score_card=allow_score_card),
             "source": "fallback",
             "top_score": float(top_score),
             "model_used": self.last_model_used,
@@ -1471,10 +2400,13 @@ GENERAL KNOWLEDGE RULES:
         level: str = "Inter",
         history: Optional[List[Dict[str, Any]]] = None,
         route_info: Optional[Dict[str, Any]] = None,
+        images_list: Optional[List[Dict[str, str]]] = None,
+        pyq_exemplars: Optional[List[Dict[str, Any]]] = None,
+        cloud_store: Any = None,
     ) -> AsyncGenerator[str, None]:
         """
         Streaming version of get_response: yields text tokens in real time with
-        query routing and automatic MAX_TOKENS continuation.
+        query routing, chunk sanitization/merging, and automatic MAX_TOKENS continuation.
         """
         if not self.has_api_key():
             raise Exception("GEMINI_API_KEY is not configured.")
@@ -1485,16 +2417,36 @@ GENERAL KNOWLEDGE RULES:
             return
 
         history_text = self._format_history_text(history)
-        images = [{"mime_type": mime_type, "data": image_base64}] if image_base64 else []
-        user_query = message.strip() if message else "Please evaluate this student submission."
+        images = list(images_list) if images_list else ([{"mime_type": mime_type, "data": image_base64}] if image_base64 else [])
+        user_query = (message or "").strip() or "Please solve or evaluate the attached file."
 
-        route = route_info or classify_query_route(user_query, history=history, has_image=bool(image_base64))
+        route = route_info or classify_query_route(user_query, history=history, has_image=bool(images))
         query_mode = route.get("mode", "single")
-        scenario = route.get("scenario") or detect_interaction_scenario(user_query, history=history, has_image=bool(image_base64))
+        scenario = route.get("scenario") or detect_interaction_scenario(
+            user_query,
+            history=history,
+            has_image=bool(images),
+            doc_type=route.get("doc_type") or None,
+        )
+        response_mode = route.get("response_mode") or ("evaluator" if scenario == "STUDENT_SUBMISSION" else "solver")
+        wants_verbatim = bool(route.get("wants_verbatim", False))
+        allow_tips = bool(route.get("allow_tips", False))
         max_tokens = int(route.get("max_tokens") or select_max_output_tokens(user_query, query_mode=query_mode, scenario=scenario))
 
         level_prefix = f"STUDENT LEVEL: The student is preparing for {course} {level}. Answer strictly within this level's syllabus, depth and exam pattern. Do not use concepts from higher levels unless asked."
-        scenario_instructions = self._get_scenario_instructions(scenario, course, level, level_prefix)
+        scenario_instructions = self._get_scenario_instructions(
+            scenario,
+            course,
+            level,
+            level_prefix,
+            allow_tips=allow_tips,
+            response_mode=response_mode,
+        )
+
+        if pyq_exemplars is None and (cloud_store or self.cloud_store):
+            pyq_exemplars = await self._retrieve_pyq_exemplars(
+                user_query, course=course, level=level, cloud_store=cloud_store
+            )
 
         # Multi-question test paper streaming
         if query_mode == "multi_paper":
@@ -1505,6 +2457,8 @@ GENERAL KNOWLEDGE RULES:
                 course=course,
                 level=level,
                 history_text=history_text,
+                pyq_exemplars=pyq_exemplars,
+                allow_tips=allow_tips,
             )
             async for token in self._stream_llm(
                 prompt_txt,
@@ -1518,7 +2472,13 @@ GENERAL KNOWLEDGE RULES:
         # Follow-up / study-coach streaming
         if query_mode == "coach_followup":
             coach_scen_inst = self._get_scenario_instructions(
-                scenario, course, level, level_prefix, is_fallback=not bool(context_chunks)
+                scenario,
+                course,
+                level,
+                level_prefix,
+                is_fallback=not bool(context_chunks),
+                allow_tips=allow_tips,
+                response_mode=response_mode,
             )
             sys_inst, prompt_txt = self._build_coach_followup_prompts(
                 user_query=user_query,
@@ -1528,6 +2488,7 @@ GENERAL KNOWLEDGE RULES:
                 course=course,
                 level=level,
                 history_text=history_text,
+                allow_tips=allow_tips,
             )
             async for token in self._stream_llm(
                 prompt_txt,
@@ -1538,67 +2499,99 @@ GENERAL KNOWLEDGE RULES:
                 yield token
             return
 
-        # Single query: existing verbatim Section 1 + coaching Section 2 streaming pipeline
+        # Single query with Study Material excerpts
         if context_chunks and len(context_chunks) > 0:
-            try:
-                section_1_text, missing_aspects, _selected_ids = await self._select_and_render_section_1(
+            if wants_verbatim:
+                try:
+                    section_1_text, missing_aspects, _selected_ids = await self._select_and_render_section_1(
+                        user_query=user_query,
+                        context_chunks=context_chunks,
+                        history_text=history_text,
+                        images=images,
+                    )
+                    yield section_1_text + "\n\n"
+                    call2_system, call2_prompt = self._build_section2_prompts(
+                        user_query=user_query,
+                        section_1_text=section_1_text,
+                        missing_aspects=missing_aspects,
+                        scenario_instructions=scenario_instructions,
+                    )
+                    async for token in self._stream_llm(
+                        call2_prompt,
+                        images=images,
+                        system_instruction=call2_system,
+                        max_tokens=max_tokens,
+                    ):
+                        yield token
+                    return
+                except Exception as stream_err:
+                    logger.warning("Extractive stream notice, falling back to standard stream", error=str(stream_err))
+            else:
+                sys_inst, prompt_txt = self._build_icai_answer_prompts(
                     user_query=user_query,
                     context_chunks=context_chunks,
-                    history_text=history_text,
-                    images=images,
-                )
-                yield section_1_text + "\n\n"
-
-                call2_system, call2_prompt = self._build_section2_prompts(
-                    user_query=user_query,
-                    section_1_text=section_1_text,
-                    missing_aspects=missing_aspects,
                     scenario_instructions=scenario_instructions,
+                    course=course,
+                    level=level,
+                    history_text=history_text,
+                    doc_type=route.get("doc_type") or "",
+                    pyq_exemplars=pyq_exemplars,
+                    allow_tips=allow_tips,
+                    response_mode=response_mode,
                 )
-                sec2_started = False
-                sec2_buffer = ""
+                startup_buf = ""
+                flushed = False
+                hit_not_in_material = False
                 async for token in self._stream_llm(
-                    call2_prompt,
+                    prompt_txt,
                     images=images,
-                    system_instruction=call2_system,
+                    system_instruction=sys_inst,
                     max_tokens=max_tokens,
                 ):
-                    if sec2_started:
+                    if flushed:
                         yield token
                         continue
-
-                    sec2_buffer += token
-                    if "### Section 2" in sec2_buffer:
-                        sec2_started = True
-                        yield sec2_buffer[sec2_buffer.index("### Section 2"):]
-                        sec2_buffer = ""
-                    elif len(sec2_buffer) > 200 and "Section 1" not in sec2_buffer:
-                        sec2_started = True
-                        if not sec2_buffer.strip().startswith("### Section 2"):
-                            yield "### Section 2 — Simple Explanation & Exam Guidance\n\n"
-                        yield sec2_buffer
-                        sec2_buffer = ""
-
-                if not sec2_started and sec2_buffer:
-                    if "### Section 2" in sec2_buffer:
-                        yield sec2_buffer[sec2_buffer.index("### Section 2"):]
+                    startup_buf += token
+                    if len(startup_buf) >= 24 or "\n" in startup_buf:
+                        if startup_buf.strip().startswith("NOT_IN_MATERIAL"):
+                            hit_not_in_material = True
+                            break
+                        flushed = True
+                        yield startup_buf
+                        startup_buf = ""
+                if not flushed and startup_buf:
+                    if startup_buf.strip() == "NOT_IN_MATERIAL":
+                        hit_not_in_material = True
                     else:
-                        yield "### Section 2 — Simple Explanation & Exam Guidance\n\n" + sec2_buffer
-                return
-            except Exception as stream_err:
-                logger.warning("Extractive stream notice, falling back to standard stream", error=str(stream_err))
+                        yield startup_buf
+                if not hit_not_in_material:
+                    return
 
-        fallback_scenario_instructions = self._get_scenario_instructions(scenario, course, level, level_prefix, is_fallback=True)
+        fallback_scenario_instructions = self._get_scenario_instructions(
+            scenario,
+            course,
+            level,
+            level_prefix,
+            is_fallback=True,
+            allow_tips=allow_tips,
+            response_mode=response_mode,
+        )
+        blueprint_block = icai_pyq_exemplars.format_exemplars_for_prompt(
+            query=user_query,
+            doc_type=route.get("doc_type") or "",
+            retrieved_pyq_chunks=pyq_exemplars,
+        )
         system_instruction = f"""{SYSTEM_PROMPT}
 
 {fallback_scenario_instructions}
 
 GENERAL KNOWLEDGE RULES:
-- NO SECTION HEADERS (STRICT): When answering under GENERAL KNOWLEDGE RULES (fallback mode), do NOT output '### Section 1' or '### Section 2' headers. Provide a unified, direct, coherent faculty explanation.
-- Answer the student's question thoroughly and completely in ONE response using standard {course} {level} syllabus knowledge.
-- Never mention files, retrieval, or sources. Speak naturally as an expert faculty mentor.
+- Provide ONE unified, exam-ready ICAI Suggested Answer using standard {course} {level} syllabus knowledge and May 2026 presentation formats.
+- Do NOT output '### Section 1' or '### Section 2' boilerplate headers or mention files, retrieval, or sources.
 """
-        prompt = f"""{history_text}Student Query:
+        prompt = f"""{history_text}{blueprint_block}
+
+Student Query:
 {user_query}
 """
         async for token in self._stream_llm(

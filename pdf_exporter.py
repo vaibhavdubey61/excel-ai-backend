@@ -28,21 +28,26 @@ body {
     padding: 0;
 }
 .title-banner {
+    display: block;
     background-color: #f8fafc;
     border: 1px solid #cbd5e1;
     border-left: 4px solid #d97706;
     padding: 10px 14px;
-    margin-bottom: 14px;
+    margin: 0 0 12px 0;
 }
 .title-main {
-    font-size: 13.5pt;
+    display: block;
+    font-size: 13pt;
     font-weight: bold;
     color: #0f172a;
+    line-height: 1.35;
     margin: 0 0 4px 0;
 }
 .title-meta {
+    display: block;
     font-size: 8.5pt;
     color: #475569;
+    line-height: 1.35;
     margin: 0;
 }
 h1 {
@@ -118,12 +123,15 @@ pre {
     margin: 8px 0;
     white-space: pre-wrap;
 }
-blockquote {
-    border-left: 3px solid #d97706;
+blockquote, .notice-banner {
+    display: block;
+    border: 1px solid #fde68a;
+    border-left: 3.5px solid #d97706;
     background-color: #fffbeb;
-    padding: 7px 11px;
-    margin: 8px 0;
+    padding: 8px 12px;
+    margin: 8px 0 11px 0;
     color: #374151;
+    line-height: 1.5;
 }
 hr {
     border: 0;
@@ -209,6 +217,10 @@ def _parse_alignments(sep_line: str) -> List[str]:
     return aligns
 
 
+def _normalize_heading_key(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
 def markdown_to_html(
     markdown_text: str,
     title: str = "",
@@ -219,7 +231,11 @@ def markdown_to_html(
     lines = (markdown_text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     out: List[str] = []
 
-    if title or level or subject:
+    has_banner = bool(title or level or subject)
+    norm_banner_title = _normalize_heading_key(title)
+    skipped_duplicate_heading = False
+
+    if has_banner:
         meta_parts = ["Excel AI — ICAI Exam Coach"]
         if level:
             lvl_clean = level.strip()
@@ -284,7 +300,18 @@ def markdown_to_html(
         if hm:
             _close_lists()
             h_level = len(hm.group(1))
-            out.append(f"<h{h_level}>{_format_inline_markdown(hm.group(2).strip())}</h{h_level}>")
+            h_raw = hm.group(2).strip()
+            # Avoid duplicating the exact title already displayed in .title-banner
+            if (
+                has_banner
+                and not skipped_duplicate_heading
+                and norm_banner_title
+                and _normalize_heading_key(re.sub(r"[*_`]", "", h_raw)) == norm_banner_title
+            ):
+                skipped_duplicate_heading = True
+                i += 1
+                continue
+            out.append(f"<h{h_level}>{_format_inline_markdown(h_raw)}</h{h_level}>")
             i += 1
             continue
 
@@ -318,16 +345,25 @@ def markdown_to_html(
             out.append("".join(tbl_parts))
             continue
 
-        # Blockquote (> ...)
+        # Blockquote / Notice Banner (> ...) — coalesce wrapped lines cleanly in reading order
         if stripped.startswith(">"):
             _close_lists()
-            bq_lines: List[str] = []
+            bq_paras: List[str] = []
+            cur_para: List[str] = []
             while i < n and lines[i].strip().startswith(">"):
-                content = re.sub(r"^>\s?", "", lines[i].strip())
+                content = re.sub(r"^>\s?", "", lines[i].strip()).strip()
                 if content:
-                    bq_lines.append(_format_inline_markdown(content))
+                    cur_para.append(_format_inline_markdown(content))
+                elif cur_para:
+                    bq_paras.append(" ".join(cur_para))
+                    cur_para = []
                 i += 1
-            out.append(f"<blockquote>{'<br/>'.join(bq_lines)}</blockquote>")
+            if cur_para:
+                bq_paras.append(" ".join(cur_para))
+            bq_html = "<br/>".join(bq_paras)
+            is_notice = bool(bq_paras and re.search(r"(?:note:|important:|disclaimer:)", bq_paras[0], re.IGNORECASE))
+            cls_attr = ' class="notice-banner"' if is_notice else ""
+            out.append(f"<blockquote{cls_attr}><p style=\"margin:0;\">{bq_html}</p></blockquote>")
             continue
 
         # ICAI Diamond bullet (♦)
@@ -396,13 +432,30 @@ def markdown_to_html(
     return f"<html><body>{''.join(out)}</body></html>"
 
 
+def _fit_text_width(text: str, max_width: float, fontname: str = "helv", fontsize: float = 8.0) -> str:
+    """Truncates text by actual rendered glyph width so left/right header strings never collide."""
+    s = (text or "").strip()
+    if not s or max_width <= 20:
+        return ""
+    if pymupdf.get_text_length(s, fontname=fontname, fontsize=fontsize) <= max_width:
+        return s
+    while len(s) > 4 and pymupdf.get_text_length(s + "...", fontname=fontname, fontsize=fontsize) > max_width:
+        s = s[:-1]
+    return s.rstrip() + "..."
+
+
 def _stamp_headers_and_footers(
     doc: pymupdf.Document,
     title: str,
     level: str,
     subject: str,
+    has_title_banner: bool = True,
 ) -> None:
-    """Stamps crisp ICAI Coach header and Page X of Y footer onto every A4 page."""
+    """
+    Stamps non-overlapping running header on continuation pages (Page 2+) and
+    Page X of Y footer on every A4 page. Page 1 relies solely on .title-banner to
+    avoid duplicate header/title lines.
+    """
     total_pages = len(doc)
     lvl_badge = level.strip()
     if lvl_badge and not lvl_badge.upper().startswith("CA"):
@@ -414,39 +467,45 @@ def _stamp_headers_and_footers(
     elif lvl_badge:
         left_header = f"{left_header} ({lvl_badge})"
 
-    right_title = (title or "Study Notes").strip()
-    if len(right_title) > 48:
-        right_title = right_title[:45].rstrip() + "..."
+    raw_right_title = (title or "Study Notes").strip()
 
     for idx in range(total_pages):
         page = doc[idx]
         w = page.rect.width
         h = page.rect.height
+        usable_w = w - 80.0
 
-        # Header text and divider line
-        page.insert_text(
-            pymupdf.Point(40, 28),
-            left_header[:70],
-            fontsize=8.5,
-            fontname="helv",
-            color=(0.12, 0.23, 0.37),
-        )
-        tw = pymupdf.get_text_length(right_title, fontname="helv", fontsize=8.0)
-        page.insert_text(
-            pymupdf.Point(max(40, w - 40 - tw), 28),
-            right_title,
-            fontsize=8.0,
-            fontname="helv",
-            color=(0.35, 0.40, 0.46),
-        )
-        page.draw_line(
-            pymupdf.Point(40, 36),
-            pymupdf.Point(w - 40, 36),
-            color=(0.80, 0.84, 0.89),
-            width=0.75,
-        )
+        # Stamp top running header ONLY on continuation pages when Page 1 has .title-banner
+        if idx > 0 or not has_title_banner:
+            left_max = usable_w * 0.54
+            left_txt = _fit_text_width(left_header, left_max, fontname="helv", fontsize=8.5)
+            left_w = pymupdf.get_text_length(left_txt, fontname="helv", fontsize=8.5)
+            right_max = max(60.0, usable_w - left_w - 16.0)
+            right_txt = _fit_text_width(raw_right_title, right_max, fontname="helv", fontsize=8.0)
+            tw = pymupdf.get_text_length(right_txt, fontname="helv", fontsize=8.0)
 
-        # Footer divider line and page numbers
+            page.insert_text(
+                pymupdf.Point(40, 28),
+                left_txt,
+                fontsize=8.5,
+                fontname="helv",
+                color=(0.12, 0.23, 0.37),
+            )
+            page.insert_text(
+                pymupdf.Point(max(40.0 + left_w + 16.0, w - 40.0 - tw), 28),
+                right_txt,
+                fontsize=8.0,
+                fontname="helv",
+                color=(0.35, 0.40, 0.46),
+            )
+            page.draw_line(
+                pymupdf.Point(40, 36),
+                pymupdf.Point(w - 40, 36),
+                color=(0.80, 0.84, 0.89),
+                width=0.75,
+            )
+
+        # Footer divider line and page numbers on all pages
         page.draw_line(
             pymupdf.Point(40, h - 36),
             pymupdf.Point(w - 40, h - 36),
@@ -478,6 +537,7 @@ def export_markdown_to_pdf(
     subject: str = "",
 ) -> bytes:
     """Renders Markdown into a styled A4 PDF document using PyMuPDF Story."""
+    has_banner = bool(title or level or subject)
     html_body = markdown_to_html(
         markdown_text=markdown,
         title=title,
@@ -489,14 +549,16 @@ def export_markdown_to_pdf(
     bio = io.BytesIO()
     writer = pymupdf.DocumentWriter(bio)
     mediabox = pymupdf.paper_rect("a4")
-    # Leave headroom (48pt) for header and footroom (46pt) for page numbers
-    content_rect = mediabox + (40, 48, -40, -46)
+    # Page 1 has .title-banner at top (no running header); Pages 2+ reserve 48pt for running header
+    first_page_rect = mediabox + (40, 32 if has_banner else 48, -40, -46)
+    cont_page_rect = mediabox + (40, 48, -40, -46)
 
     more = 1
     page_guard = 0
     while more and page_guard < 200:
         dev = writer.begin_page(mediabox)
-        more, _ = story.place(content_rect)
+        target_rect = first_page_rect if page_guard == 0 else cont_page_rect
+        more, _ = story.place(target_rect)
         story.draw(dev, None)
         writer.end_page()
         page_guard += 1
@@ -504,7 +566,9 @@ def export_markdown_to_pdf(
 
     doc = pymupdf.open(stream=bio.getvalue(), filetype="pdf")
     try:
-        _stamp_headers_and_footers(doc, title=title, level=level, subject=subject)
+        _stamp_headers_and_footers(
+            doc, title=title, level=level, subject=subject, has_title_banner=has_banner
+        )
         doc.subset_fonts()
         return doc.tobytes(garbage=4, deflate=True)
     finally:

@@ -33,7 +33,7 @@
     <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script>
     <!-- Lucide Icons -->
     <script src="https://unpkg.com/lucide@latest"></script>
-    <link rel="stylesheet" href="/static/styles.css?v=2.7.0">
+    <link rel="stylesheet" href="/static/styles.css?v=2.8.0">
 </head>
 <body class="bg-[#212121] text-[#ececec] font-sans h-screen flex overflow-hidden antialiased select-none">
 
@@ -170,13 +170,13 @@
                 </div>
 
                 <!-- Input Capsule -->
-                <div class="bg-[#2f2f2f] border border-[#404040] rounded-3xl p-1.5 flex items-end gap-1.5 shadow-xl focus-within:border-neutral-500 transition">
+                <div id="chat-input-capsule" class="bg-[#2f2f2f] border border-[#404040] rounded-3xl p-1.5 flex items-end gap-1.5 shadow-xl focus-within:border-neutral-500 transition">
                     
                     <!-- Attachment Button -->
-                    <button onclick="document.getElementById('file-input').click()" title="Attach photo of handwritten answer sheet or question" class="p-2.5 rounded-full text-neutral-400 hover:text-white hover:bg-[#3a3a3a] transition flex-shrink-0">
+                    <button onclick="document.getElementById('file-input').click()" title="Attach image, screenshot, PDF, DOCX, or TXT" class="p-2.5 rounded-full text-neutral-400 hover:text-white hover:bg-[#3a3a3a] transition flex-shrink-0">
                         <i data-lucide="paperclip" class="w-5 h-5"></i>
                     </button>
-                    <input type="file" id="file-input" accept="image/*,.pdf" class="hidden" onchange="handleFileSelect(event)">
+                    <input type="file" id="file-input" accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.txt,image/png,image/jpeg,image/webp,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" class="hidden" onchange="handleFileSelect(event)">
 
                     <!-- Textarea -->
                     <textarea id="chat-input" rows="1" placeholder="Ask anything, paste notes, or attach files..." class="flex-1 bg-transparent resize-none border-0 p-2 text-sm text-neutral-100 placeholder-neutral-400 focus:outline-none focus:ring-0 max-h-36 leading-relaxed" onkeydown="handleKeyDown(event)" oninput="autoResize(this)"></textarea>
@@ -502,6 +502,6 @@
     </div>
 
     <!-- App JavaScript -->
-    <script src="/static/app.js?v=2.7.0"></script>
+    <script src="/static/app.js?v=2.8.0"></script>
 </body>
 </html>

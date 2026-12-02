@@ -22,3 +22,5 @@ mobile_app/
 diff_vs_main.patch
 *.patch
 study_materials/
+.gravitas/
+.agents/

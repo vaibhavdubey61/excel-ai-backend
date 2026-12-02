@@ -875,7 +875,8 @@ def discover_target_files(
         raise FileNotFoundError(f"Study materials root not found: {root_dir}")
 
     all_pdf_paths = []
-    for dirpath, _, filenames in os.walk(root_dir):
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        dirnames[:] = [d for d in dirnames if d.lower() != "pyq"]
         for fn in filenames:
             if fn.lower().endswith(".pdf"):
                 all_pdf_paths.append(os.path.join(dirpath, fn))

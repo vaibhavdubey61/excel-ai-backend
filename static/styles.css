@@ -13,6 +13,21 @@ body {
     box-shadow: none;
 }
 
+/* Seamless Borderless User Message on Dark Canvas */
+.user-message-seamless {
+    background-color: transparent;
+    border: none;
+    outline: none;
+    box-shadow: none;
+    border-radius: 0;
+}
+
+/* Drag-and-drop visual highlight on input capsule */
+.drop-zone-active {
+    border-color: #f59e0b !important;
+    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25);
+}
+
 /* Typography & Prose in Markdown */
 .markdown-body {
     font-size: 0.9375rem; /* 15px */

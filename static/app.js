@@ -9,9 +9,11 @@ let chatSessions = [];
 document.addEventListener("DOMContentLoaded", () => {
     lucide.createIcons();
     initClipboardPaste();
+    initDragAndDrop();
     initSpeechRecognition();
     loadSessionsFromStorage();
     initStudentTrack();
+    updateSendButtonState();
 });
 
 // Student Course & Level Track
@@ -96,6 +98,16 @@ function saveStudentOnboarding() {
 function autoResize(textarea) {
     textarea.style.height = "auto";
     textarea.style.height = Math.min(textarea.scrollHeight, 140) + "px";
+    updateSendButtonState();
+}
+
+function updateSendButtonState() {
+    const input = document.getElementById("chat-input");
+    const sendBtn = document.getElementById("send-btn");
+    if (!sendBtn) return;
+    const hasText = Boolean(input && input.value.trim().length > 0);
+    const hasAttachment = Boolean(selectedFile);
+    sendBtn.disabled = !(hasText || hasAttachment);
 }
 
 // Enter to send
@@ -271,7 +283,7 @@ function renderActiveSessionMessages() {
 
     session.messages.forEach(msg => {
         if (msg.role === "user") {
-            appendUserBubble(msg.content, msg.imageUrl, false);
+            appendUserBubble(msg.content, msg.imageUrl, false, msg.attachmentName || "");
         } else {
             appendAssistantBubble(msg.content, false);
         }
@@ -284,6 +296,27 @@ function renderActiveSessionMessages() {
 
 // ----------------- FILE ATTACHMENTS -----------------
 
+const ALLOWED_ATTACHMENT_EXTS = ["png", "jpg", "jpeg", "webp", "pdf", "docx", "txt"];
+const ALLOWED_ATTACHMENT_MIMES = new Set([
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/webp",
+    "application/pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "text/plain"
+]);
+
+function isSupportedAttachment(file) {
+    if (!file) return false;
+    const name = (file.name || "").toLowerCase();
+    const ext = name.includes(".") ? name.split(".").pop() : "";
+    if (ext && ALLOWED_ATTACHMENT_EXTS.includes(ext)) return true;
+    const mime = (file.type || "").toLowerCase();
+    if (ALLOWED_ATTACHMENT_MIMES.has(mime) || mime.startsWith("image/")) return true;
+    return false;
+}
+
 function handleFileSelect(event) {
     const file = event.target.files[0];
     if (!file) return;
@@ -291,48 +324,120 @@ function handleFileSelect(event) {
 }
 
 function setAttachment(file) {
-    selectedFile = file;
+    if (!isSupportedAttachment(file)) {
+        alert("Unsupported file format. Please upload PNG, JPG, JPEG, WEBP, PDF, DOCX, or TXT.");
+        return;
+    }
+
+    // Ensure clipboard blobs carry a clean filename with extension
+    let normalizedFile = file;
+    if (!file.name && file.type && file.type.startsWith("image/")) {
+        const ext = (file.type.split("/")[1] || "png").replace("jpeg", "jpg");
+        normalizedFile = new File([file], `screenshot_${Date.now()}.${ext}`, { type: file.type });
+    }
+
+    selectedFile = normalizedFile;
     const previewContainer = document.getElementById("attachment-preview");
     const thumb = document.getElementById("attachment-thumb");
     const icon = document.getElementById("attachment-icon");
     const nameSpan = document.getElementById("attachment-name");
 
-    nameSpan.innerText = file.name;
+    nameSpan.innerText = normalizedFile.name || "Attached file";
     previewContainer.classList.remove("hidden");
 
-    if (file.type.startsWith("image/")) {
+    if (normalizedFile.type && normalizedFile.type.startsWith("image/")) {
         const reader = new FileReader();
         reader.onload = (e) => {
             thumb.src = e.target.result;
             thumb.classList.remove("hidden");
             icon.classList.add("hidden");
         };
-        reader.readAsDataURL(file);
+        reader.readAsDataURL(normalizedFile);
     } else {
         thumb.classList.add("hidden");
         icon.classList.remove("hidden");
     }
+    updateSendButtonState();
     lucide.createIcons();
 }
 
 function clearAttachment() {
     selectedFile = null;
-    document.getElementById("file-input").value = "";
-    document.getElementById("attachment-preview").classList.add("hidden");
-    document.getElementById("attachment-thumb").src = "";
+    const fileInput = document.getElementById("file-input");
+    if (fileInput) fileInput.value = "";
+    const preview = document.getElementById("attachment-preview");
+    if (preview) preview.classList.add("hidden");
+    const thumb = document.getElementById("attachment-thumb");
+    if (thumb) {
+        thumb.src = "";
+        thumb.classList.add("hidden");
+    }
+    updateSendButtonState();
 }
 
-// Clipboard Paste
+// Clipboard Paste (Ctrl+V screenshots & files)
 function initClipboardPaste() {
     window.addEventListener("paste", (event) => {
-        const items = (event.clipboardData || event.originalEvent.clipboardData).items;
-        for (let item of items) {
-            if (item.type.indexOf("image") === 0) {
+        const cd = event.clipboardData || (event.originalEvent && event.originalEvent.clipboardData);
+        if (!cd) return;
+        const items = cd.items || [];
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (item.kind === "file" || (item.type && item.type.indexOf("image") === 0)) {
                 const blob = item.getAsFile();
-                setAttachment(blob);
-                break;
+                if (blob && isSupportedAttachment(blob)) {
+                    event.preventDefault();
+                    setAttachment(blob);
+                    return;
+                }
             }
         }
+        const files = cd.files || [];
+        if (files.length > 0 && isSupportedAttachment(files[0])) {
+            event.preventDefault();
+            setAttachment(files[0]);
+        }
+    });
+}
+
+// Drag-and-drop files onto the chat window
+function initDragAndDrop() {
+    const capsule = document.getElementById("chat-input-capsule");
+    const dropTargets = [document.body];
+    let dragDepth = 0;
+
+    dropTargets.forEach(target => {
+        if (!target) return;
+        target.addEventListener("dragenter", (e) => {
+            if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files")) {
+                e.preventDefault();
+                dragDepth++;
+                if (capsule) capsule.classList.add("drop-zone-active");
+            }
+        });
+        target.addEventListener("dragover", (e) => {
+            if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files")) {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = "copy";
+                if (capsule) capsule.classList.add("drop-zone-active");
+            }
+        });
+        target.addEventListener("dragleave", (e) => {
+            if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files")) {
+                dragDepth = Math.max(0, dragDepth - 1);
+                if (dragDepth === 0 && capsule) capsule.classList.remove("drop-zone-active");
+            }
+        });
+        target.addEventListener("drop", (e) => {
+            dragDepth = 0;
+            if (capsule) capsule.classList.remove("drop-zone-active");
+            const files = e.dataTransfer && e.dataTransfer.files;
+            if (files && files.length > 0) {
+                e.preventDefault();
+                e.stopPropagation();
+                setAttachment(files[0]);
+            }
+        });
     });
 }
 
@@ -396,10 +501,11 @@ function toggleVoiceInput() {
 
 async function sendMessage() {
     const input = document.getElementById("chat-input");
-    const text = input.value.trim();
+    const text = input ? input.value.trim() : "";
     const currentAttachment = selectedFile;
+    const hasAttachment = Boolean(currentAttachment);
 
-    if (!text && !currentAttachment) return;
+    if (!(text.length > 0 || hasAttachment)) return;
 
     // Ensure session exists
     let session = chatSessions.find(s => s.id === currentSessionId);
@@ -408,34 +514,75 @@ async function sendMessage() {
         session = chatSessions[0];
     }
 
-    // Auto-name chat title on first message
-    if (session.messages.length === 0 && text) {
-        session.title = text.length > 28 ? text.substring(0, 28) + "..." : text;
+    // Auto-name chat title on first message (using text or attachment filename)
+    if (session.messages.length === 0) {
+        const titleSource = text || (currentAttachment ? currentAttachment.name : "");
+        if (titleSource) {
+            session.title = titleSource.length > 28 ? titleSource.substring(0, 28) + "..." : titleSource;
+        }
     }
+
+    // Build FormData payload completely BEFORE clearing attachment/input state
+    const formData = new FormData();
+    formData.append("message", text);
+    if (currentAttachment) {
+        const attName = currentAttachment.name || "upload.png";
+        const clonedBytes = await currentAttachment.arrayBuffer();
+        const safeBlob = new File([clonedBytes], attName, {
+            type: currentAttachment.type || "application/octet-stream"
+        });
+        formData.append("file", safeBlob, attName);
+    }
+
+    const course = localStorage.getItem("excel_user_course") || "CA";
+    const level = localStorage.getItem("excel_user_level") || "Inter";
+    formData.append("course", course);
+    formData.append("level", level);
+
+    // Send prior conversation turns (including persisted extracted_text from previous uploads)
+    const historyList = (session.messages || []).slice(-6).map(m => {
+        const entry = {
+            role: m.role || "user",
+            text: m.content || m.text || ""
+        };
+        if (m.extractedText) entry.extracted_text = m.extractedText;
+        if (m.docType) entry.doc_type = m.docType;
+        if (m.attachmentName) entry.attachment_name = m.attachmentName;
+        return entry;
+    });
+    formData.append("history", JSON.stringify(historyList));
+
+    const activeSessionId = session.id || currentSessionId || "";
+    if (activeSessionId) formData.append("session_id", activeSessionId);
 
     // Switch view
     document.getElementById("welcome-view").classList.add("hidden");
     const container = document.getElementById("messages-container");
     container.classList.remove("hidden");
 
-    // 1. Render User Bubble
+    // 1. Render User Message (borderless & seamless)
     let imageUrl = "";
-    if (currentAttachment && currentAttachment.type.startsWith("image/")) {
+    const attachmentName = currentAttachment ? (currentAttachment.name || "Attached file") : "";
+    if (currentAttachment && currentAttachment.type && currentAttachment.type.startsWith("image/")) {
         imageUrl = URL.createObjectURL(currentAttachment);
     }
-    appendUserBubble(text, imageUrl, true);
+    appendUserBubble(text, imageUrl, true, attachmentName);
 
     // Save user message to session
-    session.messages.push({
+    const userMsgRecord = {
         role: "user",
         content: text,
-        imageUrl: imageUrl
-    });
+        imageUrl: imageUrl,
+        attachmentName: attachmentName
+    };
+    session.messages.push(userMsgRecord);
     saveSessionsToStorage();
 
-    // Reset input
-    input.value = "";
-    autoResize(input);
+    // Reset input only AFTER FormData is completely built
+    if (input) {
+        input.value = "";
+        autoResize(input);
+    }
     clearAttachment();
 
     // 2. Render Loading State (Seamless ChatGPT-style layout)
@@ -463,25 +610,6 @@ async function sendMessage() {
     scrollChatToBottom();
     lucide.createIcons();
 
-    // 3. Make API Call
-    const formData = new FormData();
-    if (text) formData.append("message", text);
-    if (currentAttachment) formData.append("file", currentAttachment);
-
-    const course = localStorage.getItem("excel_user_course") || "CA";
-    const level = localStorage.getItem("excel_user_level") || "Inter";
-    formData.append("course", course);
-    formData.append("level", level);
-
-    const historyList = (session.messages || []).slice(-6).map(m => ({
-        role: m.role || "user",
-        text: m.content || m.text || ""
-    }));
-    formData.append("history", JSON.stringify(historyList));
-
-    const activeSessionId = session.id || currentSessionId || "";
-    if (activeSessionId) formData.append("session_id", activeSessionId);
-
     try {
         const resp = await fetch("/api/chat", {
             method: "POST",
@@ -493,6 +621,8 @@ async function sendMessage() {
         let pdfExportFlag = false;
         let pdfTarget = "current";
         let finalAiBubble = null;
+        let resolvedExtractedText = "";
+        let resolvedDocType = "";
 
         if (contentType.includes("text/event-stream") && resp.body) {
             const loader = document.getElementById(loadingId);
@@ -530,6 +660,8 @@ async function sendMessage() {
                             if (payload.reply) {
                                 replyMarkdown = payload.reply;
                             }
+                            if (payload.extracted_text) resolvedExtractedText = payload.extracted_text;
+                            if (payload.doc_type) resolvedDocType = payload.doc_type;
                             if (payload.pdf_export) {
                                 pdfExportFlag = true;
                                 if (payload.pdf_target) pdfTarget = payload.pdf_target;
@@ -541,6 +673,8 @@ async function sendMessage() {
                                 updateAssistantBubble(aiBubble, replyMarkdown, true);
                             }
                         } else if (payload.event === "meta") {
+                            if (payload.extracted_text) resolvedExtractedText = payload.extracted_text;
+                            if (payload.doc_type) resolvedDocType = payload.doc_type;
                             if (payload.pdf_export) {
                                 pdfExportFlag = true;
                                 if (payload.pdf_target) pdfTarget = payload.pdf_target;
@@ -571,6 +705,8 @@ async function sendMessage() {
             const loader = document.getElementById(loadingId);
             if (loader) loader.remove();
 
+            if (data.extracted_text) resolvedExtractedText = data.extracted_text;
+            if (data.doc_type) resolvedDocType = data.doc_type;
             if (data.pdf_export) {
                 pdfExportFlag = true;
                 if (data.pdf_target) pdfTarget = data.pdf_target;
@@ -589,14 +725,22 @@ async function sendMessage() {
             finalAiBubble = appendAssistantBubble(replyMarkdown, true);
         }
 
+        // Persist extracted_text on the user message so follow-up turns remember the upload
+        if (resolvedExtractedText) {
+            userMsgRecord.extractedText = resolvedExtractedText;
+        }
+        if (resolvedDocType) {
+            userMsgRecord.docType = resolvedDocType;
+        }
+
         // Save assistant message to session
         if (replyMarkdown) {
             session.messages.push({
                 role: "assistant",
                 content: replyMarkdown
             });
-            saveSessionsToStorage();
         }
+        saveSessionsToStorage();
 
         if (pdfExportFlag) {
             highlightAndDownloadPdf(finalAiBubble, pdfTarget);
@@ -610,27 +754,35 @@ async function sendMessage() {
     }
 }
 
-function appendUserBubble(text, imageUrl, scroll) {
+function appendUserBubble(text, imageUrl, scroll, attachmentName = "") {
     const container = document.getElementById("messages-container");
     const userDiv = document.createElement("div");
-    userDiv.className = "flex justify-end w-full";
+    userDiv.className = "flex justify-end w-full py-1";
 
-    let imgHtml = "";
+    let attachmentHtml = "";
     if (imageUrl) {
-        imgHtml = `
-            <div class="mb-2.5">
-                <img src="${imageUrl}" class="max-h-56 rounded-xl border border-neutral-700 shadow-md" alt="upload">
+        attachmentHtml = `
+            <div class="flex justify-end">
+                <img src="${imageUrl}" class="max-h-56 rounded-xl object-contain" alt="upload">
+            </div>
+        `;
+    } else if (attachmentName) {
+        attachmentHtml = `
+            <div class="inline-flex items-center gap-1.5 text-xs text-amber-300 font-medium justify-end ml-auto">
+                <i data-lucide="file-text" class="w-3.5 h-3.5 text-amber-400"></i>
+                <span>${escapeHtml(attachmentName)}</span>
             </div>
         `;
     }
 
     userDiv.innerHTML = `
-        <div class="bg-[#2f2f2f] text-neutral-100 rounded-2xl px-5 py-3.5 max-w-xl text-[14.5px] leading-relaxed shadow-sm border border-[#3d3d3d]">
-            ${imgHtml}
-            ${text ? `<p class="whitespace-pre-wrap">${escapeHtml(text)}</p>` : ''}
+        <div class="user-message-seamless text-neutral-100 max-w-2xl text-[15px] leading-relaxed text-right ml-auto space-y-2">
+            ${attachmentHtml}
+            ${text ? `<p class="whitespace-pre-wrap text-right text-neutral-100">${escapeHtml(text)}</p>` : ''}
         </div>
     `;
     container.appendChild(userDiv);
+    if (window.lucide && lucide.createIcons) lucide.createIcons();
     if (scroll) scrollChatToBottom();
 }
 
