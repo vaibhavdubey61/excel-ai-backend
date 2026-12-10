@@ -58,5 +58,13 @@ class DbPostgresFailureTests(unittest.TestCase):
             self.assertEqual(db.ping()["ok"], False)
 
 
+class DbErrorClassificationTests(unittest.TestCase):
+    def test_classifies_common_connection_failures(self):
+        self.assertEqual(db._classify_pg_error('FATAL:  password authentication failed for user "postgres.x"'), "password_rejected")
+        self.assertEqual(db._classify_pg_error("FATAL: Tenant or user not found"), "wrong_user_or_project")
+        self.assertEqual(db._classify_pg_error("could not translate host name \"db.x\" to address"), "unknown_host")
+        self.assertEqual(db._classify_pg_error("connection timeout expired"), "connect_timeout")
+
+
 if __name__ == "__main__":
     unittest.main()

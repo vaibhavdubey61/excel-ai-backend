@@ -114,10 +114,65 @@ def _pg_get_pool():
     return _pg_pool
 
 
+_pg_down_until = 0.0
+_pg_last_error = ""
+
+
+def _classify_pg_error(msg: str) -> str:
+    m = (msg or "").lower()
+    if "password authentication failed" in m:
+        return "password_rejected"
+    if "tenant or user not found" in m or "role" in m and "does not exist" in m:
+        return "wrong_user_or_project"
+    if "could not translate host name" in m or "name or service not known" in m or "nodename" in m:
+        return "unknown_host"
+    if "timeout" in m or "timed out" in m:
+        return "connect_timeout"
+    if "ssl" in m:
+        return "ssl_error"
+    if "too many" in m or "max client" in m:
+        return "too_many_connections"
+    return "connect_failed"
+
+
+def _diagnose_pg_failure() -> str:
+    """One direct connection attempt to learn WHY the pool cannot connect (never logs the URL)."""
+    try:
+        import psycopg
+
+        url = os.getenv("DATABASE_URL", DATABASE_URL).strip()
+        with psycopg.connect(url, connect_timeout=int(os.getenv("DB_CONNECT_TIMEOUT", "6"))):
+            return "recovered"
+    except Exception as e:  # noqa: BLE001
+        return _classify_pg_error(str(e))
+
+
 @contextmanager
 def _pg_conn() -> Iterator[Any]:
-    with _pg_get_pool().connection() as conn:
+    """Pooled connection with a back-off: after a failed connect, wait before trying again so a
+    misconfigured password cannot hammer the server (Supabase bans IPs after repeated failures)."""
+    global _pg_down_until, _pg_last_error
+    import time as _time
+
+    if _time.monotonic() < _pg_down_until:
+        raise RuntimeError(f"database unavailable ({_pg_last_error or 'backing off'})")
+    try:
+        conn_cm = _pg_get_pool().connection()
+        conn = conn_cm.__enter__()
+    except Exception as e:
+        reason = _diagnose_pg_failure() if type(e).__name__ == "PoolTimeout" else _classify_pg_error(str(e))
+        _pg_last_error = reason
+        _pg_down_until = _time.monotonic() + float(os.getenv("DB_RETRY_BACKOFF", "60"))
+        logger.error("Postgres connection failed: %s", reason)
+        raise RuntimeError(f"database unavailable ({reason})") from e
+    _pg_last_error = ""
+    try:
         yield conn
+    except BaseException as e:
+        if not conn_cm.__exit__(type(e), e, e.__traceback__):
+            raise
+    else:
+        conn_cm.__exit__(None, None, None)
 
 
 def _pg_sql(sql: str) -> str:
@@ -301,7 +356,7 @@ def ping() -> Dict[str, Any]:
         _fetch_value("SELECT 1")
         return {"backend": backend(), "ok": True}
     except Exception as e:
-        return {"backend": backend(), "ok": False, "error": type(e).__name__}
+        return {"backend": backend(), "ok": False, "error": _pg_last_error or type(e).__name__}
 
 
 # ---------------------------------------------------------------------------
