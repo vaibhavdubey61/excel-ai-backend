@@ -2,19 +2,11 @@ import unittest
 from unittest.mock import patch, MagicMock, AsyncMock
 import numpy as np
 
-from reranker import CrossEncoderReranker, _sigmoid, get_reranker
+from reranker import CrossEncoderReranker, get_reranker
 
 
 class TestCrossEncoderReranker(unittest.IsolatedAsyncioTestCase):
     """Unit tests for CrossEncoderReranker and 2-stage retrieval pipeline."""
-
-    def test_sigmoid_math(self):
-        """Test numerically stable sigmoid calculation."""
-        self.assertAlmostEqual(_sigmoid(0.0), 0.5, places=4)
-        self.assertGreater(_sigmoid(2.0), 0.85)
-        self.assertLess(_sigmoid(-2.0), 0.15)
-        self.assertAlmostEqual(_sigmoid(100.0), 1.0, places=4)
-        self.assertAlmostEqual(_sigmoid(-100.0), 0.0, places=4)
 
     def test_singleton_get_reranker(self):
         """Verify get_reranker returns a singleton instance."""
@@ -35,11 +27,11 @@ class TestCrossEncoderReranker(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(reranker.is_available())
 
         chunks = [
-            {"content": "Chunk A", "score": 0.40, "doc_name": "DocA"},
-            {"content": "Chunk B", "score": 0.90, "doc_name": "DocB"},
-            {"content": "Chunk C", "score": 0.75, "doc_name": "DocC"},
-            {"content": "Chunk D", "score": 0.65, "doc_name": "DocD"},
-            {"content": "Chunk E", "score": 0.80, "doc_name": "DocE"},
+            {"content": "Chunk A - study material paragraph on income tax provisions.", "score": 0.40, "doc_name": "DocA"},
+            {"content": "Chunk B - study material paragraph on income tax provisions.", "score": 0.90, "doc_name": "DocB"},
+            {"content": "Chunk C - study material paragraph on income tax provisions.", "score": 0.75, "doc_name": "DocC"},
+            {"content": "Chunk D - study material paragraph on income tax provisions.", "score": 0.65, "doc_name": "DocD"},
+            {"content": "Chunk E - study material paragraph on income tax provisions.", "score": 0.80, "doc_name": "DocE"},
         ]
 
         # Top 2 with min_score 0.70
@@ -51,72 +43,94 @@ class TestCrossEncoderReranker(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(len(results), 2)
-        self.assertEqual(results[0]["content"], "Chunk B")
-        self.assertEqual(results[1]["content"], "Chunk E")
+        self.assertTrue(results[0]["content"].startswith("Chunk B"))
+        self.assertTrue(results[1]["content"].startswith("Chunk E"))
         self.assertEqual(results[0]["original_score"], 0.90)
         self.assertEqual(results[0]["rerank_score"], 0.90)
 
+    @patch.dict("os.environ", {"RERANK_FUSION_WEIGHT": "0"})
     async def test_rerank_scoring_and_sorting(self):
-        """Verify cross-encoder scores candidate chunks, sorts descending, and caps at top_k."""
-        reranker = CrossEncoderReranker(enabled=True)
+        """FlashRank scores every candidate, results are sorted by rerank score, filtered and capped at top_k."""
+        reranker = CrossEncoderReranker(enabled=True, provider="local")
 
-        # 6 candidate chunks with various initial vector scores
+        # Dense scores kept below RERANK_DENSE_FLOOR so the dense-rescue safety net does not re-add chunks.
         candidate_chunks = [
-            {"content": "Low relevance chunk", "score": 0.88, "doc_name": "Doc1", "section": "Sec 1"},
-            {"content": "Exact match for Section 115BAC slabs", "score": 0.65, "doc_name": "Doc2", "section": "Sec 2"},
-            {"content": "Medium relevance chunk", "score": 0.70, "doc_name": "Doc3", "section": "Sec 3"},
-            {"content": "High relevance chunk about rebates under 87A", "score": 0.66, "doc_name": "Doc4", "section": "Sec 4"},
-            {"content": "Irrelevant chunk about GST filing", "score": 0.64, "doc_name": "Doc5", "section": "Sec 5"},
-            {"content": "Another high relevance chunk", "score": 0.63, "doc_name": "Doc6", "section": "Sec 6"},
+            {"content": "Low relevance chunk about partnership accounts and goodwill.", "score": 0.50, "doc_name": "Doc1"},
+            {"content": "Exact match for Section 115BAC slabs under the new tax regime.", "score": 0.45, "doc_name": "Doc2"},
+            {"content": "Medium relevance chunk about rates of income tax for individuals.", "score": 0.48, "doc_name": "Doc3"},
+            {"content": "High relevance chunk about rebates under section 87A of the Act.", "score": 0.46, "doc_name": "Doc4"},
+            {"content": "Irrelevant chunk about GST return filing and due dates for GSTR-3B.", "score": 0.44, "doc_name": "Doc5"},
+            {"content": "Another high relevance chunk on default tax regime and its slabs.", "score": 0.43, "doc_name": "Doc6"},
         ]
+        mock_scores = {0: 0.45, 1: 0.96, 2: 0.72, 3: 0.91, 4: 0.30, 5: 0.84}
 
-        # Mock _predict_sync to return specific calibrated scores
-        # Note order corresponds to candidate_chunks
-        mock_scores = [0.45, 0.96, 0.72, 0.91, 0.30, 0.84]
+        fake_ranker = MagicMock()
+        fake_ranker.rerank.side_effect = lambda req: [
+            {"id": p["id"], "text": p["text"], "score": mock_scores[p["id"]]} for p in req.passages
+        ]
+        reranker._local_ranker = fake_ranker
 
-        with patch.object(reranker, "_predict_sync", return_value=mock_scores):
-            with patch.object(reranker, "is_available", return_value=True):
-                reranked = await reranker.rerank(
-                    query="What are the Section 115BAC slabs?",
-                    chunks=candidate_chunks,
-                    top_k=4,
-                    min_score=0.62
-                )
+        reranked = await reranker.rerank(
+            query="What are the Section 115BAC slabs?",
+            chunks=candidate_chunks,
+            top_k=4,
+            min_rerank_score=0.62,
+        )
 
-        # Strictly top 4 chunks
+        fake_ranker.rerank.assert_called_once()
         self.assertEqual(len(reranked), 4)
+        self.assertEqual([c["doc_name"] for c in reranked], ["Doc2", "Doc4", "Doc6", "Doc3"])
+        self.assertAlmostEqual(reranked[0]["rerank_score"], 0.96)
+        self.assertTrue(all(c["reranked"] for c in reranked))
+        self.assertNotIn("Doc1", [c["doc_name"] for c in reranked])
+        self.assertNotIn("Doc5", [c["doc_name"] for c in reranked])
 
-        # Verify sorted by rerank_score descending
-        self.assertEqual(reranked[0]["content"], "Exact match for Section 115BAC slabs")
-        self.assertEqual(reranked[0]["rerank_score"], 0.96)
-        self.assertEqual(reranked[0]["original_score"], 0.65)
-        self.assertEqual(reranked[0]["score"], 0.96)
+    @patch.dict("os.environ", {"RERANK_FUSION_WEIGHT": "1.0"})
+    async def test_rerank_blends_fusion_order(self):
+        """With fusion weight 1.0 the cross-encoder rank is blended with the upstream fusion rank (RRF-style)."""
+        reranker = CrossEncoderReranker(enabled=True, provider="local")
+        candidate_chunks = [
+            {"content": "Low relevance chunk about partnership accounts and goodwill.", "score": 0.50, "doc_name": "Doc1"},
+            {"content": "Exact match for Section 115BAC slabs under the new tax regime.", "score": 0.45, "doc_name": "Doc2"},
+            {"content": "Medium relevance chunk about rates of income tax for individuals.", "score": 0.48, "doc_name": "Doc3"},
+            {"content": "High relevance chunk about rebates under section 87A of the Act.", "score": 0.46, "doc_name": "Doc4"},
+            {"content": "Irrelevant chunk about GST return filing and due dates for GSTR-3B.", "score": 0.44, "doc_name": "Doc5"},
+            {"content": "Another high relevance chunk on default tax regime and its slabs.", "score": 0.43, "doc_name": "Doc6"},
+        ]
+        mock_scores = {0: 0.45, 1: 0.96, 2: 0.72, 3: 0.91, 4: 0.30, 5: 0.84}
+        fake_ranker = MagicMock()
+        fake_ranker.rerank.side_effect = lambda req: [
+            {"id": p["id"], "text": p["text"], "score": mock_scores[p["id"]]} for p in req.passages
+        ]
+        reranker._local_ranker = fake_ranker
 
-        self.assertEqual(reranked[1]["content"], "High relevance chunk about rebates under 87A")
-        self.assertEqual(reranked[1]["rerank_score"], 0.91)
+        reranked = await reranker.rerank(
+            query="What are the Section 115BAC slabs?",
+            chunks=candidate_chunks,
+            top_k=4,
+            min_rerank_score=0.62,
+        )
 
-        self.assertEqual(reranked[2]["content"], "Another high relevance chunk")
-        self.assertEqual(reranked[2]["rerank_score"], 0.84)
-
-        self.assertEqual(reranked[3]["content"], "Medium relevance chunk")
-        self.assertEqual(reranked[3]["rerank_score"], 0.72)
-
-        # Verify filtered out chunks:
-        # "Low relevance chunk" had r_score 0.45 (< 0.62 min_score)
-        # "Irrelevant chunk" had r_score 0.30 (< 0.62 min_score)
-        contents = [c["content"] for c in reranked]
-        self.assertNotIn("Low relevance chunk", contents)
-        self.assertNotIn("Irrelevant chunk about GST filing", contents)
+        # Doc3 (fusion #3, CE #4) now edges out Doc6 (fusion #6, CE #3); raw CE scores are preserved.
+        self.assertEqual([c["doc_name"] for c in reranked], ["Doc2", "Doc4", "Doc3", "Doc6"])
+        self.assertAlmostEqual(reranked[0]["rerank_score"], 0.96)
+        self.assertNotIn("Doc5", [c["doc_name"] for c in reranked])
 
     async def test_rerank_graceful_inference_error_handling(self):
-        """Verify _predict_sync handles model exceptions without crashing."""
+        """A FlashRank inference error falls back to dense-score ordering instead of failing the request."""
         reranker = CrossEncoderReranker(enabled=True)
-        mock_model = MagicMock()
-        mock_model.predict.side_effect = RuntimeError("CUDA OOM / PyTorch error")
+        reranker.provider = "local"
+        fake_ranker = MagicMock()
+        fake_ranker.rerank.side_effect = RuntimeError("ONNX runtime error")
+        reranker._local_ranker = fake_ranker
 
-        with patch.object(reranker, "_get_model", return_value=mock_model):
-            scores = reranker._predict_sync([("query", "chunk1"), ("query", "chunk2")])
-            self.assertEqual(scores, [0.0, 0.0])
+        chunks = [
+            {"content": "Chunk about Section 44AD presumptive taxation for small businesses.", "score": 0.70, "doc_name": "A"},
+            {"content": "Chunk about Section 44ADA presumptive taxation for professionals.", "score": 0.80, "doc_name": "B"},
+        ]
+        result = await reranker.rerank(query="44AD", chunks=chunks, top_k=2, min_rerank_score=0.0)
+        self.assertEqual([c["doc_name"] for c in result], ["B", "A"])
+        self.assertFalse(result[0]["reranked"])
 
     async def test_api_chat_two_stage_retrieval_flow(self):
         """Integration test: Verify /api/chat retrieves top 20, reranks, and gives strictly top 4 to LLM."""
@@ -183,6 +197,9 @@ class TestCrossEncoderReranker(unittest.IsolatedAsyncioTestCase):
         ]
 
         with patch("app.cloud_store.query", new_callable=AsyncMock) as mock_query, \
+             patch("app.cloud_store.is_ready", return_value=True), \
+             patch("app.hybrid_search.fts_search", return_value=[]), \
+             patch("app.ai._retrieve_pyq_exemplars", new_callable=AsyncMock, return_value=[]), \
              patch("app.reranker.rerank", new_callable=AsyncMock) as mock_rerank, \
              patch("app.ai.get_response", new_callable=AsyncMock) as mock_ai_response, \
              patch("app.db.log_chat_interaction"):
@@ -199,7 +216,7 @@ class TestCrossEncoderReranker(unittest.IsolatedAsyncioTestCase):
             resp = client.post(
                 "/api/chat",
                 data={
-                    "message": "Explain Section 115BAC tax slabs",
+                    "message": "What are the Section 115BAC tax slabs?",
                     "course": "CA",
                     "level": "Inter"
                 }
@@ -209,16 +226,16 @@ class TestCrossEncoderReranker(unittest.IsolatedAsyncioTestCase):
             data = resp.json()
             self.assertIn("Section 115BAC", data["reply"])
 
-            # Verify Stage 1 fetched top 20
+            # Verify Stage 1 fetched PINECONE_TOP_K dense candidates
             mock_query.assert_called_once()
             _, query_kwargs = mock_query.call_args
-            self.assertEqual(query_kwargs.get("top_k"), 20)
+            self.assertEqual(query_kwargs.get("top_k"), app.PINECONE_TOP_K)
 
             # Verify Stage 2 received all 20 candidate chunks
             mock_rerank.assert_called_once()
             _, rerank_kwargs = mock_rerank.call_args
             self.assertEqual(len(rerank_kwargs.get("chunks")), 20)
-            self.assertEqual(rerank_kwargs.get("top_k"), 4)
+            self.assertEqual(rerank_kwargs.get("top_k"), app.RERANK_TOP_K)
 
             # Verify Stage 3 passed strictly the reranked top 4 chunks to LLM
             mock_ai_response.assert_called_once()

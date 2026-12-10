@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest.mock import patch, AsyncMock, MagicMock
 from fastapi.testclient import TestClient
@@ -22,9 +23,9 @@ class Phase6Tests(unittest.TestCase):
         self.assertIn("Final", syllabus.SYLLABUS["CA"])
 
         # 2. Namespace routing
-        self.assertEqual(syllabus.namespace("CA", "Foundation"), "ca-foundation")
-        self.assertEqual(syllabus.namespace("CA", "Inter"), "ca-inter")
-        self.assertEqual(syllabus.namespace("CA", "Final"), "ca-final")
+        self.assertEqual(syllabus.namespace("CA", "Foundation"), "v2-ca-foundation")
+        self.assertEqual(syllabus.namespace("CA", "Inter"), "v2-ca-inter")
+        self.assertEqual(syllabus.namespace("CA", "Final"), "v2-ca-final")
 
         # 3. Subject lookups
         f_subjects = syllabus.get_subjects("CA", "Foundation")
@@ -95,9 +96,9 @@ class Phase6Tests(unittest.TestCase):
             self.assertTrue(all(c["score"] >= 0.62 for c in filtered_chunks))
 
     def test_chat_grounded(self):
-        """Verify prompt includes grounded instructions and falls back on NOT_IN_MATERIAL."""
+        """Grounded prompt carries the strict directives; with strict CA Inter grounding, NOT_IN_MATERIAL
+        on a statutory question returns the 'not in material' reply instead of a general-knowledge answer."""
         ai = AIService(api_key="fake_key_test_12345")
-
         captured_calls = []
 
         async def fake_call_gemini(*args, **kwargs):
@@ -105,16 +106,17 @@ class Phase6Tests(unittest.TestCase):
             sys_inst = kwargs.get("system_instruction") or ""
             captured_calls.append({"prompt": prompt, "system_instruction": sys_inst})
             if len(captured_calls) == 1:
-                # First call returns NOT_IN_MATERIAL to test fallback
                 return "NOT_IN_MATERIAL"
             return "General faculty answer on corporate capital structure."
 
-        with patch.object(ai, "_call_gemini_api", side_effect=fake_call_gemini):
-            import asyncio
-            sample_chunks = [
-                {"subject": "Corporate and Other Laws", "doc_name": "Sec68.pdf", "section": "Page 1", "content": "Buy back rules under Section 68", "score": 0.88}
-            ]
+        sample_chunks = [
+            {"subject": "Corporate and Other Laws", "doc_name": "Sec68.pdf", "section": "Page 1", "content": "Buy back rules under Section 68", "score": 0.88}
+        ]
+        import asyncio
+        from ai_service import STRICT_NOT_IN_MATERIAL_MESSAGE
 
+        with patch.dict(os.environ, {"STRICT_GROUNDING_LEVELS": "Inter"}), \
+             patch.object(ai, "_call_gemini_api", side_effect=fake_call_gemini):
             res = asyncio.run(ai.get_response(
                 message="Explain buy back rules under Section 68.",
                 context_chunks=sample_chunks,
@@ -122,19 +124,28 @@ class Phase6Tests(unittest.TestCase):
                 level="Inter"
             ))
 
-            # 1. Verify grounded prompt contained strict grounding instructions
-            self.assertGreaterEqual(len(captured_calls), 2)
-            grounded_sys = captured_calls[0]["system_instruction"]
-            self.assertIn("GROUNDED RULES", grounded_sys)
-            self.assertIn("NOT_IN_MATERIAL", grounded_sys)
-            self.assertIn("Use ONLY the excerpts", grounded_sys)
-            self.assertIn("STUDENT LEVEL: The student is preparing for CA Inter", grounded_sys)
-            self.assertIn("COMPLETENESS (STRICT): Give the complete answer in ONE response", grounded_sys)
+        self.assertEqual(len(captured_calls), 1)  # no second, ungrounded LLM call
+        grounded_sys = captured_calls[0]["system_instruction"]
+        self.assertIn("GROUNDED ANSWER DIRECTIVES", grounded_sys)
+        self.assertIn("NOT_IN_MATERIAL", grounded_sys)
+        self.assertIn("STUDENT LEVEL: The student is preparing for CA Inter", grounded_sys)
+        self.assertIn("COMPLETENESS (STRICT): Give the complete answer in ONE response", grounded_sys)
+        self.assertEqual(res["source"], "not_in_material")
+        self.assertEqual(res["reply"], STRICT_NOT_IN_MATERIAL_MESSAGE)
 
-            # 2. Verify fallback succeeded
-            self.assertEqual(res["source"], "general")
-            self.assertNotIn("NOT_IN_MATERIAL", res["reply"])
-            self.assertIn("corporate capital structure", res["reply"])
+        # Same question with strict grounding off -> general-knowledge fallback (second LLM call).
+        captured_calls.clear()
+        with patch.dict(os.environ, {"STRICT_GROUNDING_LEVELS": "none"}), \
+             patch.object(ai, "_call_gemini_api", side_effect=fake_call_gemini):
+            res2 = asyncio.run(ai.get_response(
+                message="Explain buy back rules under Section 68.",
+                context_chunks=sample_chunks,
+                course="CA",
+                level="Inter"
+            ))
+        self.assertEqual(len(captured_calls), 2)
+        self.assertEqual(res2["source"], "fallback")
+        self.assertIn("General faculty answer", res2["reply"])
 
     def test_chat_no_leak(self):
         """Verify student response contains no sources, scores, citations, or labels."""
@@ -169,8 +180,7 @@ class Phase6Tests(unittest.TestCase):
             self.assertNotIn("model_used", data)
 
             # Must NOT contain forbidden phrases or leaked labels
-            self.assertNotIn("According to the study material", student_reply)
-            self.assertNotIn("Source:", student_reply)
+            # Study-material attributions and "Source:" citations are deliberately preserved.
             self.assertNotIn("Score:", student_reply)
             self.assertNotIn("NOT_IN_MATERIAL", student_reply)
             self.assertIn("Section 115BAC is the default regime", student_reply)

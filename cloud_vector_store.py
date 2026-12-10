@@ -3,12 +3,19 @@ import hashlib
 import logging
 from typing import List, Dict, Any, Optional
 import httpx
+from http_pool import pooled_client
 import asyncio
+from collections import OrderedDict
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 PINECONE_INDEX_HOST = "https://excel-ai-materials-dlalmyk.svc.aped-4627-b74a.pinecone.io"
+
+
+_QUERY_EMBED_CACHE_SIZE = int(os.getenv("QUERY_EMBED_CACHE_SIZE", "2048"))
+_QUERY_EMBED_CACHE: "OrderedDict[str, List[float]]" = OrderedDict()
+_QUERY_EMBED_INFLIGHT: Dict[str, "asyncio.Future"] = {}
 
 class QuotaExhaustedError(Exception):
     """Raised when daily embedding quota is exhausted across all available API keys."""
@@ -88,6 +95,37 @@ class CloudVectorStore:
     switch_to_secondary_key = switch_to_next_key
 
     async def get_embedding(self, text: str, task_type: str = "RETRIEVAL_QUERY") -> List[float]:
+        """
+        Query embeddings are cached (LRU) and concurrent identical requests share one API call:
+        /api/chat embeds the same question for the study-material and PYQ namespaces in parallel.
+        Document embeddings (ingestion) bypass the cache.
+        """
+        if task_type != "RETRIEVAL_QUERY":
+            return await self._get_embedding_uncached(text, task_type=task_type)
+
+        key = hashlib.sha256(f"{task_type}\x00{text[:6000]}".encode("utf-8")).hexdigest()
+        cached = _QUERY_EMBED_CACHE.get(key)
+        if cached is not None:
+            _QUERY_EMBED_CACHE.move_to_end(key)
+            return cached
+
+        pending = _QUERY_EMBED_INFLIGHT.get(key)
+        if pending is not None and not pending.done():
+            return await asyncio.shield(pending)
+
+        fut = asyncio.ensure_future(self._get_embedding_uncached(text, task_type=task_type))
+        _QUERY_EMBED_INFLIGHT[key] = fut
+        try:
+            vec = await asyncio.shield(fut)
+        finally:
+            if _QUERY_EMBED_INFLIGHT.get(key) is fut:
+                _QUERY_EMBED_INFLIGHT.pop(key, None)
+        _QUERY_EMBED_CACHE[key] = vec
+        while len(_QUERY_EMBED_CACHE) > _QUERY_EMBED_CACHE_SIZE:
+            _QUERY_EMBED_CACHE.popitem(last=False)
+        return vec
+
+    async def _get_embedding_uncached(self, text: str, task_type: str = "RETRIEVAL_QUERY") -> List[float]:
         """Generates a 768-dim vector embedding with automatic multi-key failover."""
         for attempt in range(5):
             url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent?key={self.active_key}"
@@ -99,7 +137,7 @@ class CloudVectorStore:
                 "taskType": task_type,
                 "outputDimensionality": 768
             }
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with pooled_client(timeout=10.0) as client:
                 resp = await client.post(url, json=payload)
                 if resp.status_code == 200:
                     return resp.json()["embedding"]["values"]
@@ -155,7 +193,7 @@ class CloudVectorStore:
                 ]
 
                 try:
-                    async with httpx.AsyncClient(timeout=45.0) as client:
+                    async with pooled_client(timeout=45.0) as client:
                         resp = await client.post(url, json={"requests": requests})
                         if resp.status_code == 200:
                             data = resp.json()
@@ -265,7 +303,7 @@ class CloudVectorStore:
             if namespace:
                 payload["namespace"] = namespace
 
-            async with httpx.AsyncClient(timeout=45.0) as client:
+            async with pooled_client(timeout=45.0) as client:
                 resp = await client.post(url, headers=headers, json=payload)
                 if resp.status_code != 200:
                     raise Exception(f"Pinecone upsert failed {resp.status_code}: {resp.text}")
@@ -304,7 +342,7 @@ class CloudVectorStore:
         if subject:
             payload["filter"] = {"subject": {"$eq": subject}}
 
-        async with httpx.AsyncClient(timeout=12.0) as client:
+        async with pooled_client(timeout=12.0) as client:
             resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code != 200:
                 raise Exception(f"Pinecone query failed {resp.status_code}: {resp.text}")

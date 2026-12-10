@@ -16,17 +16,17 @@ class Phase2Tests(unittest.TestCase):
         # 1. CA Foundation
         self.assertIn("Accounting", syllabus.SYLLABUS["CA"]["Foundation"])
         self.assertIn("Business Laws", syllabus.SYLLABUS["CA"]["Foundation"])
-        self.assertEqual(syllabus.namespace("CA", "Foundation"), "ca-foundation")
+        self.assertEqual(syllabus.namespace("CA", "Foundation"), "v2-ca-foundation")
 
         # 2. CA Inter
         self.assertIn("Taxation", syllabus.SYLLABUS["CA"]["Inter"])
         self.assertIn("Corporate and Other Laws", syllabus.SYLLABUS["CA"]["Inter"])
-        self.assertEqual(syllabus.namespace("CA", "Inter"), "ca-inter")
+        self.assertEqual(syllabus.namespace("CA", "Inter"), "v2-ca-inter")
 
         # 3. CA Final
         self.assertIn("Financial Reporting", syllabus.SYLLABUS["CA"]["Final"])
         self.assertIn("Direct Tax Laws and International Taxation", syllabus.SYLLABUS["CA"]["Final"])
-        self.assertEqual(syllabus.namespace("CA", "Final"), "ca-final")
+        self.assertEqual(syllabus.namespace("CA", "Final"), "v2-ca-final")
 
         # 4. Validation
         self.assertTrue(syllabus.is_valid_course_level("CA", "Foundation"))
@@ -46,46 +46,36 @@ class Phase2Tests(unittest.TestCase):
         self.assertIn("CA", data["syllabus"])
 
     def test_chunking_with_context_prefix_and_ocr(self):
-        # Create an in-memory PDF with 2 pages:
-        # Page 1: normal text (> 40 chars)
-        # Page 2: empty (simulating scanned image page)
-        writer = pypdf.PdfWriter()
-        writer.add_blank_page(width=72, height=72)
-        writer.add_blank_page(width=72, height=72)
-        
-        pdf_stream = io.BytesIO()
-        writer.write(pdf_stream)
-        pdf_stream.seek(0)
+        """Real 2-page PDF: page 1 has text, page 2 is blank (scanned) -> chunks with context prefix + OCR flag."""
+        import pymupdf
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_textbox(
+            pymupdf.Rect(50, 50, 550, 800),
+            "Section 115BAC provides concessional tax rates for individuals and HUF under the new tax regime. " * 6,
+            fontsize=11,
+        )
+        doc.new_page()  # blank page, as a scanned page would extract
+        pdf_stream = io.BytesIO(doc.tobytes())
 
-        # Mock pypdf reader pages text extraction
-        with patch("pypdf.PdfReader") as mock_reader_cls:
-            mock_reader = mock_reader_cls.return_value
-            mock_page1 = unittest.mock.MagicMock()
-            # 60 words for page 1
-            mock_page1.extract_text.return_value = "Section 115BAC provides concessional tax rates for individuals and HUF. " * 5
-            mock_page2 = unittest.mock.MagicMock()
-            mock_page2.extract_text.return_value = "" # Scanned page
+        total_pages, chunks, needs_ocr = extract_chunks_from_pdf_stream(
+            pdf_stream,
+            doc_name="Tax_Notes.pdf",
+            subject="Taxation",
+            course="CA",
+            level="Inter"
+        )
 
-            mock_reader.pages = [mock_page1, mock_page2]
-
-            total_pages, chunks, needs_ocr = extract_chunks_from_pdf_stream(
-                pdf_stream,
-                doc_name="Tax_Notes.pdf",
-                subject="Taxation",
-                course="CA",
-                level="Inter"
-            )
-
-            self.assertEqual(total_pages, 2)
-            self.assertTrue(needs_ocr) # Scanned page detected!
-            self.assertGreaterEqual(len(chunks), 1)
-
-            # Check context prefix
-            first_chunk = chunks[0]
-            self.assertIn("[Taxation | Tax_Notes.pdf | Page 1]", first_chunk["content"])
-            self.assertEqual(first_chunk["course"], "CA")
-            self.assertEqual(first_chunk["level"], "Inter")
-            self.assertEqual(first_chunk["subject"], "Taxation")
+        self.assertEqual(total_pages, 2)
+        self.assertTrue(needs_ocr)
+        self.assertGreaterEqual(len(chunks), 1)
+        first_chunk = chunks[0]
+        self.assertTrue(first_chunk["content"].startswith("[Taxation | Tax_Notes.pdf |"))
+        self.assertIn("Page 1", first_chunk["content"].split("\n", 1)[0])
+        self.assertIn("Section 115BAC", first_chunk["content"])
+        self.assertEqual(first_chunk["course"], "CA")
+        self.assertEqual(first_chunk["level"], "Inter")
+        self.assertEqual(first_chunk["subject"], "Taxation")
 
     def test_cloud_vector_store_namespace_and_task_type(self):
         cvs = CloudVectorStore(gemini_api_key="test_key", pinecone_api_key="test_key")
@@ -149,7 +139,7 @@ class Phase2Tests(unittest.TestCase):
             data = res_valid.json()
             self.assertTrue(data.get("success"))
             self.assertIn("job_id", data)
-            self.assertEqual(data.get("namespace"), "ca-inter")
+            self.assertEqual(data.get("namespace"), "v2-ca-inter")
 
             job_id = data["job_id"]
             # 3. Check GET /api/admin/jobs/{job_id}

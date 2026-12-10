@@ -12,6 +12,8 @@ from ai_service import (
 )
 
 
+# These tests exercise the general-knowledge fallback path, so strict CA Inter grounding is turned off.
+@patch.dict(os.environ, {"STRICT_GROUNDING_LEVELS": "none"})
 class TestCircuitBreakerAndRetry(unittest.IsolatedAsyncioTestCase):
     """Unit tests for Tenacity Exponential Backoff and Pybreaker Circuit Breaker."""
 

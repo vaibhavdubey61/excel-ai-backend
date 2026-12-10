@@ -264,6 +264,8 @@ class TestAppRetrievalGuardsAndObservability(unittest.TestCase):
         self.assertAlmostEqual(top_s, 0.72, places=4)
 
 
+# These tests exercise the general-knowledge fallback path, so strict CA Inter grounding is turned off.
+@patch.dict(os.environ, {"STRICT_GROUNDING_LEVELS": "none"})
 class TestFallbackGroundingContract(unittest.IsolatedAsyncioTestCase):
     def test_sanitize_fallback_reply_strips_citations_and_pyq_badges(self):
         dirty = (

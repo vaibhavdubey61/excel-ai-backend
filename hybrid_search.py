@@ -13,6 +13,9 @@ Solves the exact statutory terminology challenge:
 """
 import os
 import re
+import gzip
+import json
+import hashlib
 import sqlite3
 import traceback
 import asyncio
@@ -21,8 +24,6 @@ from typing import List, Dict, Any, Optional, Tuple
 import db
 
 logger = structlog.get_logger("excel_ai.hybrid_search")
-
-_fts_initialized = False
 
 def is_toc_or_junk_chunk(doc_name: str, content: str) -> Tuple[bool, str]:
     """
@@ -68,20 +69,38 @@ def is_toc_or_junk_chunk(doc_name: str, content: str) -> Tuple[bool, str]:
 
     return False, ""
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_FTS_DB_PATH = os.path.join(BASE_DIR, "data", "fts_index.db")
+FTS_BUNDLE_DIR = os.path.join(BASE_DIR, "data", "fts")
+
+
+def get_fts_db_path() -> str:
+    """
+    Path of the SQLite file holding the keyword (FTS5) index.
+    Kept separate from the app DB (chat logs, materials) so it can be rebuilt from the
+    committed bundles in data/fts/*.jsonl.gz on every deploy (Render disks are ephemeral).
+    """
+    return os.getenv("FTS_DB_PATH", "").strip() or DEFAULT_FTS_DB_PATH
+
+
 def get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
-    target_path = db_path or db.get_db_path()
+    target_path = db_path or get_fts_db_path()
     os.makedirs(os.path.dirname(os.path.abspath(target_path)), exist_ok=True)
     conn = sqlite3.connect(target_path, timeout=15.0)
     conn.row_factory = sqlite3.Row
     return conn
 
+
+_fts_initialized_paths: set = set()
+
+
 def init_fts_index(db_path: Optional[str] = None, force: bool = False):
-    """Initializes the FTS5 full-text search table if not already created."""
-    global _fts_initialized
-    if _fts_initialized and not force:
+    """Initializes the FTS5 full-text search table (once per DB file) if not already created."""
+    target = os.path.abspath(db_path or get_fts_db_path())
+    if target in _fts_initialized_paths and not force and os.path.exists(target):
         return
 
-    conn = get_connection(db_path)
+    conn = get_connection(target)
     try:
         with conn:
             conn.execute("""
@@ -99,12 +118,106 @@ def init_fts_index(db_path: Optional[str] = None, force: bool = False):
                     tokenize = 'porter unicode61'
                 );
             """)
-        _fts_initialized = True
-        logger.info("Initialized SQLite FTS5 table 'chunk_fts'", db_path=db_path or db.get_db_path())
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS fts_bundle_meta (bundle TEXT PRIMARY KEY, sha256 TEXT, namespaces TEXT, rows INTEGER, loaded_at TEXT)"
+            )
+        _fts_initialized_paths.add(target)
+        logger.info("Initialized SQLite FTS5 table 'chunk_fts'", db_path=target)
     except Exception as e:
         logger.error("Error initializing FTS5 table", error=str(e))
     finally:
         conn.close()
+
+
+def _file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def load_fts_bundle(bundle_path: str, db_path: Optional[str] = None, force: bool = False) -> Dict[str, Any]:
+    """
+    Loads one gzipped JSONL bundle (one chunk per line) into chunk_fts.
+    Only the namespaces present in the bundle are replaced; other namespaces are untouched.
+    Skips work when the bundle's sha256 matches what was last loaded.
+    """
+    target = db_path or get_fts_db_path()
+    init_fts_index(target)
+    bundle_name = os.path.basename(bundle_path)
+    sha = _file_sha256(bundle_path)
+
+    conn = get_connection(target)
+    try:
+        row = conn.execute("SELECT sha256, rows FROM fts_bundle_meta WHERE bundle = ?", (bundle_name,)).fetchone()
+        if row and row["sha256"] == sha and not force:
+            return {"bundle": bundle_name, "status": "up_to_date", "rows": row["rows"]}
+
+        records: List[Tuple] = []
+        namespaces: set = set()
+        with gzip.open(bundle_path, "rt", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                r = json.loads(line)
+                ns = r.get("namespace") or ""
+                namespaces.add(ns)
+                records.append((
+                    r.get("chunk_id") or "", ns, r.get("course") or "", r.get("level") or "",
+                    r.get("subject") or "General", r.get("section_or_standard") or "",
+                    r.get("doc_name") or "", str(r.get("page_start", "")), str(r.get("page_end", "")),
+                    r.get("content") or "",
+                ))
+
+        with conn:
+            for ns in namespaces:
+                conn.execute("DELETE FROM chunk_fts WHERE namespace = ?", (ns,))
+            conn.executemany(
+                "INSERT INTO chunk_fts(chunk_id, namespace, course, level, subject, section_or_standard, doc_name, page_start, page_end, content) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                records,
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO fts_bundle_meta(bundle, sha256, namespaces, rows, loaded_at) VALUES (?, ?, ?, ?, datetime('now'))",
+                (bundle_name, sha, ",".join(sorted(namespaces)), len(records)),
+            )
+        logger.info("Loaded FTS bundle", bundle=bundle_name, rows=len(records), namespaces=sorted(namespaces))
+        return {"bundle": bundle_name, "status": "loaded", "rows": len(records), "namespaces": sorted(namespaces)}
+    finally:
+        conn.close()
+
+
+def ensure_fts_bundles_loaded(bundle_dir: Optional[str] = None, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Loads every data/fts/*.jsonl.gz bundle whose content changed since the last load."""
+    if os.getenv("FTS_BUNDLE_AUTOLOAD", "true").strip().lower() in ("false", "0", "no"):
+        return []
+    directory = bundle_dir or FTS_BUNDLE_DIR
+    if not os.path.isdir(directory):
+        return []
+    results = []
+    for name in sorted(os.listdir(directory)):
+        if name.endswith(".jsonl.gz"):
+            try:
+                results.append(load_fts_bundle(os.path.join(directory, name), db_path=db_path))
+            except Exception as e:
+                logger.error("Failed to load FTS bundle", bundle=name, error=repr(e))
+                results.append({"bundle": name, "status": "error", "error": repr(e)})
+    return results
+
+
+def fts_row_counts(db_path: Optional[str] = None) -> Dict[str, int]:
+    """Returns {namespace: rows} for health checks."""
+    init_fts_index(db_path)
+    conn = get_connection(db_path)
+    try:
+        return {r[0]: r[1] for r in conn.execute("SELECT namespace, count(*) FROM chunk_fts GROUP BY namespace").fetchall()}
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+
 
 def index_chunks(chunks: List[Dict[str, Any]], namespace: str = "", db_path: Optional[str] = None):
     """Indexes chunks into the SQLite FTS5 full-text index."""
@@ -140,36 +253,133 @@ def index_chunks(chunks: List[Dict[str, Any]], namespace: str = "", db_path: Opt
     finally:
         conn.close()
 
+_FTS_STOP_WORDS = {
+    "a", "an", "the", "and", "or", "of", "to", "in", "on", "at", "by", "is", "it", "be", "as", "if",
+    "what", "which", "when", "where", "who", "whom", "why", "how", "does", "did", "do", "done",
+    "are", "was", "were", "will", "shall", "should", "would", "could", "can", "may", "might", "must",
+    "for", "under", "with", "from", "into", "about", "also", "their", "there", "this", "that", "these",
+    "those", "have", "has", "had", "been", "being", "more", "some", "any", "all", "its", "his", "her",
+    "our", "your", "you", "they", "them", "per", "over", "than", "then", "such", "other", "only", "not",
+    "explain", "describe", "discuss", "define", "definition", "meaning", "mean", "means", "meant", "state",
+    "list", "briefly", "brief", "short", "note", "notes", "write", "give", "provide", "tell", "show",
+    "example", "examples", "answer", "question", "questions", "marks", "mark", "analyse", "analyze",
+    "evaluate", "examine", "elaborate", "please", "according", "icai", "study", "material", "module",
+    "chapter", "act", "acts", "section", "sections", "rule", "rules", "provisions", "provision", "relevant",
+    "applicable", "required", "requirement", "requirements", "conditions", "condition", "treatment",
+    "treated", "case", "cases", "point", "points", "between", "difference", "distinguish", "regarding",
+    "related", "relating", "within", "without", "after", "before", "while", "during", "both", "each",
+    "every", "way", "ways", "need", "needs", "important", "importance", "concept", "concepts",
+}
+
+_STAT_NORMALISE = [
+    (re.compile(r"\bu\s*/\s*s\.?\s*", re.I), "section "),
+    (re.compile(r"\bsecs?\.?\s*(?=\d)", re.I), "section "),
+    (re.compile(r"\bs\.\s*(?=\d)", re.I), "section "),
+    (re.compile(r"\bindas\s*(?=\d)", re.I), "ind as "),
+]
+_STAT_REF_RE = re.compile(
+    r"\b(section|rule|ind\s+as|as|sa|sqc|sre|sae|srs|article|form)\s*[-:]?\s*(\d{1,4}[a-z]{0,6})\b((?:\s*\(\s*[0-9a-z]{1,4}\s*\))*)",
+    re.I,
+)
+_SCHEDULE_RE = re.compile(r"\bschedule\s+([ivx]{1,5}|\d{1,2})\b", re.I)
+
+# bm25 column weights in table column order:
+# chunk_id, namespace, course, level, subject, section_or_standard, doc_name, page_start, page_end, content
+_BM25_WEIGHTS = "0.0, 0.0, 0.0, 0.0, 0.5, 4.0, 0.0, 0.0, 0.0, 1.0"
+_MATCH_COLUMNS = "{section_or_standard subject content}"
+
+
+def _normalise_statutory_text(query: str) -> str:
+    text = query or ""
+    for pattern, repl in _STAT_NORMALISE:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def build_fts_queries(query: str) -> Tuple[str, str]:
+    """
+    Builds two FTS5 MATCH expressions:
+      1. statutory: exact phrases for section / standard references ("section 44ad", "as 22", "sa 230")
+         plus bare alphanumeric section codes (44ad, 115bac, 80c) that carry a letter suffix.
+      2. keyword: OR of distinctive content words (porter-stemmed by FTS5, no prefix wildcards,
+         generic exam/question words removed).
+    Both are restricted to the section heading, subject and content columns.
+    """
+    text = _normalise_statutory_text(query)
+    stat_terms: List[str] = []
+    stat_tokens: set = set()
+    for kind, num, subparts in _STAT_REF_RE.findall(text):
+        kind_norm = re.sub(r"\s+", " ", kind.strip().lower())
+        num_norm = num.lower()
+        sub_tokens = re.findall(r"[0-9a-z]+", (subparts or "").lower())
+        # "as" followed by a bare number is too ambiguous unless written in caps ("AS 22")
+        if kind_norm == "as" and not re.search(r"\bAS\s*[-:]?\s*" + re.escape(num), text):
+            continue
+        if sub_tokens:
+            # "section 16(2)" is tokenised by FTS5 as: section 16 2 -> the more specific phrase ranks higher
+            sub_phrase = f'"{kind_norm} {num_norm} {" ".join(sub_tokens)}"'
+            if sub_phrase not in stat_terms:
+                stat_terms.append(sub_phrase)
+            stat_tokens.update(sub_tokens)
+        phrase = f'"{kind_norm} {num_norm}"'
+        if phrase not in stat_terms:
+            stat_terms.append(phrase)
+        stat_tokens.update(kind_norm.split())
+        stat_tokens.add(num_norm)
+        if re.search(r"[a-z]", num_norm) and re.match(r"\d", num_norm) and num_norm not in stat_terms:
+            stat_terms.append(num_norm)
+    for roman in _SCHEDULE_RE.findall(text):
+        phrase = f'"schedule {roman.lower()}"'
+        if phrase not in stat_terms:
+            stat_terms.append(phrase)
+        stat_tokens.update({"schedule", roman.lower()})
+
+    keyword_terms: List[str] = []
+    for w in re.findall(r"[A-Za-z][A-Za-z0-9]{2,}|\d+[A-Za-z]+", text):
+        wl = w.lower()
+        if wl in _FTS_STOP_WORDS or wl in stat_tokens:
+            continue
+        if wl not in keyword_terms:
+            keyword_terms.append(wl)
+    keyword_terms = keyword_terms[:12]
+
+    stat_q = f"{_MATCH_COLUMNS} : ({' OR '.join(stat_terms)})" if stat_terms else ""
+    kw_q = f"{_MATCH_COLUMNS} : ({' OR '.join(keyword_terms)})" if keyword_terms else ""
+    return stat_q, kw_q
+
+
 def clean_fts_query(query: str) -> str:
-    """Extracts high-signal statutory and keyword terms for FTS5 syntax."""
-    # Look for exact section patterns like "Section 68", "Sec. 44AD", "Ind AS 109", "SA 240"
-    sec_patterns = re.findall(r'\b(?:SECTION|SEC\.?|IND\s+AS|AS|SA|RULE)\s+[0-9]+[A-Z]*\b', query, re.IGNORECASE)
-    cleaned_terms = []
+    """Backward-compatible single MATCH expression (statutory phrases OR keywords)."""
+    stat_q, kw_q = build_fts_queries(query)
+    if stat_q and kw_q:
+        return f"({stat_q}) OR ({kw_q})"
+    return stat_q or kw_q
 
-    for sp in sec_patterns:
-        cleaned_terms.append(f'"{sp}"')
 
-    # Add other alphanumeric tokens (length >= 3)
-    words = re.findall(r'[a-zA-Z0-9]{3,}', query)
-    stop_words = {
-        "what", "are", "the", "and", "for", "under", "with", "from", "explain",
-        "describe", "give", "how", "can", "analyse", "analyze", "discuss", "evaluate",
-        "state", "mention", "marks", "per", "their", "this", "that", "there", "some",
-        "into", "been", "have", "more", "also", "about", "which", "over"
-    }
-    for w in words:
-        w_lower = w.lower()
-        if w_lower not in stop_words and not any(w_lower in sp.lower() for sp in sec_patterns):
-            safe_w = re.sub(r'[^a-zA-Z0-9]', '', w)
-            if len(safe_w) >= 3:
-                cleaned_terms.append(f"{safe_w}*")
+def _run_fts_match(
+    conn: sqlite3.Connection,
+    match_expr: str,
+    namespace: str,
+    level: Optional[str],
+    limit: int,
+) -> List[sqlite3.Row]:
+    sql = f"""
+        SELECT chunk_id, namespace, course, level, subject, section_or_standard, doc_name, page_start, page_end, content,
+               bm25(chunk_fts, {_BM25_WEIGHTS}) as rank_score
+        FROM chunk_fts
+        WHERE chunk_fts MATCH ?
+    """
+    params: List[Any] = [match_expr]
+    if namespace:
+        sql += " AND namespace = ?"
+        params.append(namespace)
+    if level:
+        sql += " AND LOWER(level) = LOWER(?)"
+        params.append(level)
+    sql += " ORDER BY rank_score ASC LIMIT ?"
+    params.append(limit)
+    return conn.execute(sql, params).fetchall()
 
-    if not cleaned_terms:
-        fallback_words = [re.sub(r'[^a-zA-Z0-9]', '', w) for w in words if len(w) >= 3]
-        return " OR ".join([f"{w}*" for w in fallback_words[:10]])
-
-    # Combine with OR, supporting up to 20 high-signal keyword terms
-    return " OR ".join(cleaned_terms[:20])
 
 def fts_search(
     query: str,
@@ -178,36 +388,39 @@ def fts_search(
     top_k: int = 18,
     db_path: Optional[str] = None
 ) -> List[Dict[str, Any]]:
-    """Performs BM25-ranked full-text keyword search in SQLite FTS5."""
+    """
+    BM25 keyword search in SQLite FTS5.
+    Statutory matches (exact section / standard phrases) are ranked first, then keyword matches
+    fill the remaining slots, so 'Section 44AD' is never drowned out by generic tax vocabulary.
+    """
     init_fts_index(db_path)
-    fts_q = clean_fts_query(query)
-    if not fts_q:
+    stat_q, kw_q = build_fts_queries(query)
+    if not stat_q and not kw_q:
         return []
 
     conn = get_connection(db_path)
-    results = []
+    results: List[Dict[str, Any]] = []
+    seen: set = set()
     try:
-        sql = """
-            SELECT chunk_id, namespace, course, level, subject, section_or_standard, doc_name, page_start, page_end, content,
-                   bm25(chunk_fts) as rank_score
-            FROM chunk_fts
-            WHERE chunk_fts MATCH ?
-        """
-        params: List[Any] = [fts_q]
-        if namespace:
-            sql += " AND namespace = ?"
-            params.append(namespace)
-        if level:
-            sql += " AND LOWER(level) = LOWER(?)"
-            params.append(level)
+        ordered_rows: List[sqlite3.Row] = []
+        # Tier 1: section reference AND topic words (e.g. "section 16" + cgst -> GST, not Income-tax s.16)
+        # Tier 2: section reference alone; Tier 3: topic words alone.
+        tiers = [f"({stat_q}) AND ({kw_q})" if (stat_q and kw_q) else "", stat_q, kw_q]
+        for expr in tiers:
+            if not expr:
+                continue
+            try:
+                rows = _run_fts_match(conn, expr, namespace, level, top_k * 2)
+            except sqlite3.OperationalError as op_err:
+                logger.warning("FTS MATCH expression rejected", query=expr, error=str(op_err))
+                continue
+            for row in rows:
+                if row["chunk_id"] in seen:
+                    continue
+                seen.add(row["chunk_id"])
+                ordered_rows.append(row)
 
-        sql += " ORDER BY rank_score ASC LIMIT ?"
-        params.append(top_k)
-
-        cursor = conn.execute(sql, params)
-        rows = cursor.fetchall()
-
-        for idx, row in enumerate(rows):
+        for row in ordered_rows:
             doc_name = row["doc_name"] or ""
             content = row["content"] or ""
             is_junk, reason = is_toc_or_junk_chunk(doc_name, content)
@@ -235,12 +448,14 @@ def fts_search(
                 "content": content,
                 "score": norm_score,
                 "fts_score": raw_bm25,
-                "fts_rank": idx + 1
+                "fts_rank": len(results) + 1
             })
+            if len(results) >= top_k:
+                break
     except Exception as e:
         logger.warning(
             "FTS search error",
-            query=fts_q,
+            query=query[:200],
             error_type=type(e).__name__,
             error=repr(e),
             traceback=traceback.format_exc()

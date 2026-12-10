@@ -18,6 +18,8 @@ Controlled via environment variables:
 """
 
 import os
+import asyncio
+import threading
 import re
 import structlog
 from typing import List, Dict, Any, Optional, Tuple
@@ -32,6 +34,22 @@ FLASHRANK_MAX_LENGTH = int(os.getenv("FLASHRANK_MAX_LENGTH", "512"))
 RERANK_DENSE_FLOOR = float(os.getenv("RERANK_DENSE_FLOOR", "0.62"))
 JINA_RERANKER_MODEL = os.getenv("JINA_RERANKER_MODEL", "jina-reranker-v3").strip() or "jina-reranker-v3"
 COHERE_RERANKER_MODEL = os.getenv("COHERE_RERANKER_MODEL", "rerank-v3.5").strip() or "rerank-v3.5"
+
+# Max concurrent FlashRank inferences (CPU-bound). Extra requests queue instead of thrashing the CPU.
+_RERANK_THREAD_SEMAPHORE = threading.BoundedSemaphore(max(1, int(os.getenv("RERANK_CONCURRENCY", "2"))))
+
+
+def _fusion_weight() -> float:
+    try:
+        return max(0.0, float(os.getenv("RERANK_FUSION_WEIGHT", "1.0")))
+    except ValueError:
+        return 1.0
+
+
+def _run_local_rerank_bounded(ranker, req):
+    with _RERANK_THREAD_SEMAPHORE:
+        return ranker.rerank(req)
+
 
 DEFAULT_WINDOW_SIZE = 1000
 DEFAULT_WINDOW_OVERLAP = 250
@@ -213,7 +231,8 @@ class CrossEncoderReranker:
         if not api_key:
             return None
         try:
-            import httpx
+            import httpx  # noqa: F401
+            from http_pool import pooled_client
             headers = {
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
@@ -225,7 +244,7 @@ class CrossEncoderReranker:
                 "documents": docs,
                 "top_n": len(docs),
             }
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with pooled_client(timeout=10.0) as client:
                 resp = await client.post(url, headers=headers, json=payload)
                 if resp.status_code == 200:
                     data = resp.json()
@@ -275,7 +294,12 @@ class CrossEncoderReranker:
         filtered_chunks = clean_chunks
         if not filtered_chunks:
             return []
-        threshold = min_rerank_score if min_rerank_score is not None else self.min_rerank_score
+        if min_rerank_score is not None:
+            threshold = min_rerank_score
+        elif min_score is not None:
+            threshold = min_score
+        else:
+            threshold = self.min_rerank_score
 
         if not self.enabled or not query:
             return self._passthrough_sort(filtered_chunks, top_k, threshold)
@@ -299,7 +323,8 @@ class CrossEncoderReranker:
                     return []
 
                 req = RerankRequest(query=query, passages=passages)
-                ranked_items = self._local_ranker.rerank(req)
+                # CPU-bound ONNX inference: run off the event loop so other students' requests keep flowing.
+                ranked_items = await asyncio.to_thread(_run_local_rerank_bounded, self._local_ranker, req)
 
                 max_scores: Dict[int, float] = {}
                 for item in ranked_items:
@@ -311,10 +336,22 @@ class CrossEncoderReranker:
                     if parent_idx not in max_scores or score_val > max_scores[parent_idx]:
                         max_scores[parent_idx] = score_val
 
+                # Rank-level blend of the cross-encoder order with the upstream (dense + BM25 RRF) order.
+                # The small CPU cross-encoder alone confuses look-alike topics across subjects
+                # (e.g. "deferred tax" vs Income-tax chunks); upstream fusion order carries that signal.
+                fusion_w = _fusion_weight()
+                ce_order = sorted(max_scores.items(), key=lambda kv: kv[1], reverse=True)
+                ce_rank = {pidx: r for r, (pidx, _) in enumerate(ce_order, start=1)}
+                k_rrf = 60.0
+
+                def _blended(pidx: int) -> float:
+                    return 1.0 / (k_rrf + ce_rank[pidx]) + fusion_w * (1.0 / (k_rrf + pidx + 1))
+
                 reranked_chunks: List[Dict[str, Any]] = []
-                for parent_idx, max_score in sorted(max_scores.items(), key=lambda kv: kv[1], reverse=True):
+                for parent_idx in sorted(max_scores.keys(), key=_blended, reverse=True):
                     orig_chunk = dict(filtered_chunks[parent_idx])
-                    orig_chunk["rerank_score"] = max_score
+                    orig_chunk["rerank_score"] = max_scores[parent_idx]
+                    orig_chunk["blended_rank_score"] = round(_blended(parent_idx), 6)
                     orig_chunk["reranked"] = True
                     reranked_chunks.append(orig_chunk)
 
@@ -374,6 +411,7 @@ class CrossEncoderReranker:
             reverse=True,
         )
         for c in sorted_chunks:
+            c.setdefault("original_score", float(c.get("score", c.get("relevance_score", 0.0))))
             if "rerank_score" not in c:
                 c["rerank_score"] = float(c.get("score", c.get("relevance_score", 0.0)))
             c["reranked"] = False

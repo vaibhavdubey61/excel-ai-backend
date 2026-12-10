@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest.mock import patch, AsyncMock
 from fastapi.testclient import TestClient
@@ -6,6 +7,8 @@ from ai_service import AIService
 import app
 
 
+# These tests exercise the general-knowledge fallback path, so strict CA Inter grounding is turned off.
+@patch.dict(os.environ, {"STRICT_GROUNDING_LEVELS": "none"})
 class TestSSEStreaming(unittest.IsolatedAsyncioTestCase):
     """Unit and integration tests for Server-Sent Events (SSE) streaming."""
 
@@ -113,7 +116,10 @@ class TestSSEStreaming(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp.status_code, 200)
             data = resp.json()
             self.assertIn("reply", data)
-            self.assertEqual(data["reply"], "Standard non-streaming JSON reply for evaluation scripts.")
+            # No usable excerpts -> general-knowledge answer, which must carry the verification banner.
+            self.assertTrue(data["reply"].endswith("Standard non-streaming JSON reply for evaluation scripts."))
+            self.assertEqual(data["source_mode"], "fallback")
+            self.assertIn("general knowledge", data["reply"])
 
 
 if __name__ == "__main__":

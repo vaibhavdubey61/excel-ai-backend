@@ -1,3 +1,4 @@
+import env_loader  # noqa: F401
 import os
 import socket
 import logging
@@ -96,6 +97,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 from typing import Dict, Any, List, Optional, AsyncGenerator, Tuple
 import httpx
+from http_pool import pooled_client
 import pymupdf
 from pydantic import BaseModel, Field, field_validator
 
@@ -473,9 +475,9 @@ def _merge_body_with_overlap(prev_body: str, next_body: str) -> str:
 
 def sanitize_and_merge_chunks(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    Sanitizes each retrieved chunk, sorts by (source_file, page_start, page_end),
+    Sanitizes each retrieved chunk, temporarily sorts by (source_file, page_start, page_end),
     merges adjacent/overlapping chunks from the same PDF so multi-page topics stay
-    contiguous, and trims dangling trailing headings.
+    contiguous, trims dangling trailing headings, then re-orders by relevance (best first).
     """
     if not chunks:
         return []
@@ -544,6 +546,11 @@ def sanitize_and_merge_chunks(chunks: List[Dict[str, Any]]) -> List[Dict[str, An
             item["text"] = final_body
         result.append(item)
 
+    # Merging needed (file, page) order; hand the LLM the most relevant excerpt first again.
+    result.sort(
+        key=lambda c: float(c["rerank_score"]) if c.get("rerank_score") is not None else float(c.get("score", 0.0) or 0.0),
+        reverse=True,
+    )
     return result
 
 
@@ -1056,6 +1063,65 @@ STREAM_HTTP_TIMEOUT = httpx.Timeout(timeout=None, connect=15.0, read=60.0, write
 CALL_HTTP_TIMEOUT = httpx.Timeout(timeout=None, connect=15.0, read=90.0, write=30.0, pool=15.0)
 
 
+STRICT_NOT_IN_MATERIAL_MESSAGE = (
+    "I couldn't find this in the ICAI study material I have for your level, so I won't answer it "
+    "from memory. For law, tax, auditing and accounting standards, a wrong section number, limit, "
+    "rate or date can cost you marks.\n\n"
+    "**What you can try:**\n"
+    "- Add the section / standard number or the chapter name (for example, \"Section 44AD presumptive taxation\" "
+    "or \"AS 22 deferred tax\").\n"
+    "- Check that the correct course and level are selected.\n"
+    "- If it relates to a recent amendment, check the latest ICAI RTP/MTP or ask your faculty."
+)
+
+# Statutory / standards vocabulary: questions containing these must be answered from the study material.
+_STATUTORY_DOUBT_RE = re.compile(
+    r"\b(?:sections?|sec\.?|u/s|sub-?section|proviso|clause|rules?|schedule\s+(?:i{1,3}|iv|v)|act|"
+    r"gst|cgst|sgst|igst|utgst|itc|input\s+tax\s+credit|reverse\s+charge|e-?way\s+bill|"
+    r"income[\s-]*tax|tds|tcs|advance\s+tax|assessment\s+year|previous\s+year|"
+    r"deductions?|exemptions?|rebate|surcharge|cess|slab|presumptive|"
+    r"companies\s+act|llp|limited\s+liability\s+partnership|nclt|roc|csr|buy-?back|dividend|"
+    r"penalt(?:y|ies)|fine|imprisonment|offence|compounding|"
+    r"sa\s*\d{3}|ind\s*as\s*\d+|caro|sqc|"
+    r"accounting\s+standards?|auditing\s+standards?|standards?\s+on\s+auditing|code\s+of\s+ethics)\b"
+    r"|\bAS\s*-?\s*\d{1,2}\b",
+    re.IGNORECASE,
+)
+
+
+def strict_grounding_levels() -> List[str]:
+    raw = os.getenv("STRICT_GROUNDING_LEVELS", "Inter")
+    return [x.strip().lower() for x in raw.split(",") if x.strip()]
+
+
+def should_refuse_ungrounded(
+    query: str,
+    level: str,
+    scenario: str = "CONCEPT_DOUBT",
+    query_mode: str = "single",
+    has_images: bool = False,
+) -> bool:
+    """
+    True when a question must NOT be answered from the model's general knowledge:
+    strict level (default CA Inter), a direct doubt/solution request (not practice, chat or
+    answer-sheet evaluation), no attachment, and statutory / standards vocabulary.
+    Long numerical practicals (lots of figures) are exempt: they are solved from the given data.
+    """
+    if (level or "").strip().lower() not in strict_grounding_levels():
+        return False
+    if has_images or query_mode not in ("single", "coach_followup"):
+        return False
+    if scenario not in ("CONCEPT_DOUBT", "SOLUTION_REQUEST"):
+        return False
+    text = (query or "").strip()
+    if not text:
+        return False
+    numbers = re.findall(r"\d[\d,]*(?:\.\d+)?", text)
+    if len(numbers) >= 4 and len(text) > 160:
+        return False
+    return bool(_STATUTORY_DOUBT_RE.search(text))
+
+
 def detect_pdf_export_request(message: str) -> bool:
     """Detects whether the student asked to export or download the response as a PDF."""
     t = (message or "").strip().lower()
@@ -1422,11 +1488,26 @@ def split_chunk_into_units(chunk_content: str, chunk_index: int = 1) -> List[Tup
         labeled_units.append((uid, u))
     return labeled_units
 
-CANDIDATE_MODELS = [
-    "gemini-flash-lite-latest",
+def _env_model_list(var_name: str, default: List[str]) -> List[str]:
+    raw = os.getenv(var_name, "").strip()
+    models = [m.strip() for m in raw.split(",") if m.strip()] if raw else []
+    return models or list(default)
+
+
+# Ordered answer-model failover chain (override with GEMINI_MODELS="a,b,c").
+# Pinned, explicit versions first: '-latest' aliases silently change behaviour when Google re-points them.
+# Benchmarked Dec 2026 on a Section 44AD computation + labour variance practical:
+#   gemini-flash-lite-latest -> wrong 44AD figure (old default)
+#   gemini-3-flash-preview   -> correct, consistently ~3.5-4 s
+#   gemini-3.5-flash         -> correct, but intermittently 40-60 s+ (timeouts), so it sits later in the chain
+# Flash-Lite is kept only as a last resort. Re-run the probe before changing this order.
+DEFAULT_GEMINI_MODELS = [
+    "gemini-3-flash-preview",
     "gemini-flash-latest",
-    "gemini-pro-latest"
+    "gemini-3.5-flash",
+    "gemini-flash-lite-latest",
 ]
+CANDIDATE_MODELS = _env_model_list("GEMINI_MODELS", DEFAULT_GEMINI_MODELS)
 
 class AIService:
     CANDIDATE_MODELS = CANDIDATE_MODELS
@@ -2470,6 +2551,14 @@ Student Query:
                     }
 
         # STEP 2: General Knowledge Fallback (clean prompt without Study Material citations or PYQ exemplars)
+        if should_refuse_ungrounded(user_query, level, scenario, query_mode, bool(images)):
+            logger.info("Strict grounding: refusing ungrounded statutory answer", level=level, scenario=scenario)
+            return {
+                "reply": STRICT_NOT_IN_MATERIAL_MESSAGE,
+                "source": "not_in_material",
+                "top_score": float(top_score),
+                "model_used": "none",
+            }
         fallback_scenario_instructions = self._get_scenario_instructions(
             scenario,
             course,
@@ -2524,10 +2613,13 @@ Student Query:
         images_list: Optional[List[Dict[str, str]]] = None,
         pyq_exemplars: Optional[List[Dict[str, Any]]] = None,
         cloud_store: Any = None,
+        outcome: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
         """
         Streaming version of get_response: yields text tokens in real time with
         query routing, chunk sanitization/merging, and automatic MAX_TOKENS continuation.
+        If `outcome` is given, outcome["source"] is set to "fallback" / "not_in_material" when the
+        answer stops being grounded, BEFORE the first token of that answer is yielded.
         """
         if not self.has_api_key():
             raise Exception("GEMINI_API_KEY is not configured.")
@@ -2696,6 +2788,14 @@ Student Query:
                 if not hit_not_in_material:
                     return
 
+        if should_refuse_ungrounded(user_query, level, scenario, query_mode, bool(images)):
+            logger.info("Strict grounding: refusing ungrounded statutory answer (stream)", level=level, scenario=scenario)
+            if outcome is not None:
+                outcome["source"] = "not_in_material"
+            yield STRICT_NOT_IN_MATERIAL_MESSAGE
+            return
+        if outcome is not None:
+            outcome["source"] = "fallback"
         fallback_scenario_instructions = self._get_scenario_instructions(
             scenario,
             course,
@@ -3063,7 +3163,7 @@ Return STRICT JSON ONLY matching this exact schema:
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        async with httpx.AsyncClient(timeout=45.0) as client:
+        async with pooled_client(timeout=45.0) as client:
             resp = await client.post(url, json=payload, headers=headers)
             if resp.status_code == 200:
                 data = resp.json()
@@ -3141,14 +3241,11 @@ Return STRICT JSON ONLY matching this exact schema:
     def _resolve_gemini_models(self, preferred_model: Optional[str] = None) -> Tuple[List[str], int]:
         """Resolves ordered candidate Gemini models and per-model retry count."""
         disable_failover = os.getenv("DISABLE_MODEL_FAILOVER", "false").lower() in ("true", "1", "yes")
-        pinned_model = os.getenv("PINNED_GEMINI_MODEL") or (self.models[0] if self.models else "gemini-flash-lite-latest")
+        pinned_model = os.getenv("PINNED_GEMINI_MODEL") or (self.models[0] if self.models else DEFAULT_GEMINI_MODELS[0])
         if disable_failover:
             return [pinned_model], 3
 
         models_to_try = list(self.models)
-        for extra in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"):
-            if extra not in models_to_try:
-                models_to_try.append(extra)
         if preferred_model and preferred_model in models_to_try:
             models_to_try = [preferred_model] + [m for m in models_to_try if m != preferred_model]
         return models_to_try, 1
@@ -3213,7 +3310,7 @@ Return STRICT JSON ONLY matching this exact schema:
             for attempt in range(max_attempts):
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.api_key}"
                 try:
-                    async with httpx.AsyncClient(timeout=CALL_HTTP_TIMEOUT) as client:
+                    async with pooled_client(timeout=CALL_HTTP_TIMEOUT) as client:
                         resp = await client.post(url, json=payload)
                         if resp.status_code == 200:
                             result = resp.json()
@@ -3331,7 +3428,7 @@ Return STRICT JSON ONLY matching this exact schema:
             for attempt in range(max_attempts):
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse&key={self.api_key}"
                 try:
-                    async with httpx.AsyncClient(timeout=STREAM_HTTP_TIMEOUT) as client:
+                    async with pooled_client(timeout=STREAM_HTTP_TIMEOUT) as client:
                         async with client.stream("POST", url, json=payload) as resp:
                             if resp.status_code == 200:
                                 yielded_any = False
@@ -3499,7 +3596,7 @@ Return STRICT JSON ONLY matching this exact schema:
             "stream": True
         }
 
-        async with httpx.AsyncClient(timeout=STREAM_HTTP_TIMEOUT) as client:
+        async with pooled_client(timeout=STREAM_HTTP_TIMEOUT) as client:
             async with client.stream("POST", url, json=payload, headers=headers) as resp:
                 if resp.status_code == 200:
                     async for line in resp.aiter_lines():

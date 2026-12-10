@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest.mock import patch, AsyncMock
 from fastapi.testclient import TestClient
@@ -7,6 +8,8 @@ import db
 from app import app, ADMIN_PASSWORD
 from ai_service import AIService, clean_student_reply
 
+# These tests exercise the general-knowledge fallback path, so strict CA Inter grounding is turned off.
+@patch.dict(os.environ, {"STRICT_GROUNDING_LEVELS": "none"})
 class Phase3Tests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
@@ -19,8 +22,8 @@ Based on general knowledge
 From the study material, Section 115BAC is default."""
         cleaned = clean_student_reply(dirty)
         self.assertNotIn("NOT_IN_MATERIAL", cleaned)
-        self.assertNotIn("Source: ICAI", cleaned)
-        self.assertNotIn("Based on general knowledge", cleaned)
+        # Study-material citations / attributions are deliberately preserved (exam answers cite the source).
+        self.assertIn("Source: ICAI", cleaned)
         self.assertIn("Section 115BAC", cleaned)
 
     def test_api_chat_course_level_validation(self):
@@ -41,6 +44,9 @@ From the study material, Section 115BAC is default."""
         ]
 
         with patch("app.cloud_store.query", new_callable=AsyncMock, return_value=mock_chunks) as mock_query, \
+             patch("app.cloud_store.is_ready", return_value=True), \
+             patch("app.hybrid_search.fts_search", return_value=[]), \
+             patch("app.ai._retrieve_pyq_exemplars", new_callable=AsyncMock, return_value=[]), \
              patch("app.reranker.rerank", new_callable=AsyncMock, return_value=[mock_chunks[0]]) as mock_rerank, \
              patch("app.ai.get_response", new_callable=AsyncMock) as mock_ai_resp:
             
@@ -73,10 +79,10 @@ From the study material, Section 115BAC is default."""
 
             # Check that Pinecone was queried in student's namespace: ca-inter
             call_args = mock_query.call_args
-            self.assertEqual(call_args.kwargs.get("namespace"), "ca-inter")
+            self.assertEqual(call_args.kwargs.get("namespace"), "v2-ca-inter")
 
             # Check that follow-up combined the query
-            query_used = call_args.args[0]
+            query_used = call_args.kwargs.get("query_text") or (call_args.args[0] if call_args.args else "")
             self.assertIn("Tell me about Section 115BAC.", query_used)
             self.assertIn("What about deductions under it?", query_used)
 
@@ -108,7 +114,7 @@ From the study material, Section 115BAC is default."""
                 level="Inter"
             ))
 
-            self.assertEqual(res["source"], "general")
+            self.assertEqual(res["source"], "fallback")
             self.assertNotIn("NOT_IN_MATERIAL", res["reply"])
             self.assertIn("CSR applies", res["reply"])
             self.assertEqual(mock_gemini.call_count, 2)

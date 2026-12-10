@@ -1,0 +1,23 @@
+# Calls the backend health endpoint every day. The health check runs a tiny query against
+# the database, which keeps a free Supabase project from pausing after 7 idle days
+# (and wakes the Render service if it is asleep).
+name: keepalive
+
+on:
+  schedule:
+    - cron: "17 3 * * *"   # daily, 08:47 IST
+  workflow_dispatch: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping /api/health
+        env:
+          HEALTH_URL: ${{ vars.HEALTH_URL || 'https://excel-ai-backend-yegx.onrender.com/api/health' }}
+        run: |
+          for i in 1 2 3; do
+            body=$(curl -fsS --max-time 90 "$HEALTH_URL") && echo "$body" && break
+            echo "attempt $i failed, retrying in 30s"; sleep 30
+          done
+          echo "$body" | grep -q '"database":{[^}]*"ok":true' || { echo "::warning::database not reachable"; exit 1; }

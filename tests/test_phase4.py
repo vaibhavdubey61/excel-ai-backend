@@ -179,7 +179,7 @@ class TestPhase4MCQ(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status_code, 200)
         mock_pinecone.assert_called_once()
         _, kwargs = mock_pinecone.call_args
-        self.assertEqual(kwargs.get("namespace"), "ca-inter")
+        self.assertEqual(kwargs.get("namespace"), "v2-ca-inter")
         self.assertEqual(kwargs.get("subject"), "Taxation")
         mock_ai_mcq.assert_called_once()
         _, ai_kwargs = mock_ai_mcq.call_args

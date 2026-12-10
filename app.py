@@ -1,3 +1,4 @@
+import env_loader  # noqa: F401  (loads .env defaults before any config is read)
 from contextlib import asynccontextmanager
 import os
 import re
@@ -9,6 +10,7 @@ import traceback
 from collections import defaultdict
 from datetime import datetime
 import uuid
+import hmac
 import csv
 import io
 from typing import Optional, List, Dict, Any, Tuple
@@ -31,6 +33,8 @@ from ai_service import (
     is_bare_command,
     extract_user_intent_flags,
     sanitize_and_merge_chunks,
+    should_refuse_ungrounded,
+    STRICT_NOT_IN_MATERIAL_MESSAGE,
 )
 from cloud_vector_store import CloudVectorStore, PINECONE_INDEX_HOST
 from ingest_materials import detect_subject
@@ -40,6 +44,8 @@ import db
 import syllabus
 import video_service
 import hybrid_search
+import calc_checker
+import http_pool
 import pdf_parser
 import pdf_exporter
 from pdf_parser import extract_chunks_from_pdf_stream
@@ -76,6 +82,9 @@ GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
 PINECONE_KEY = os.getenv("PINECONE_API_KEY", "")
 PINECONE_HOST = os.getenv("PINECONE_INDEX_HOST", PINECONE_INDEX_HOST)
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
+_IS_PRODUCTION = bool(os.getenv("RENDER")) or os.getenv("ENVIRONMENT", "").strip().lower() in ("production", "prod")
+# The default "admin123" is published in .env.example; never accept it on a deployed server.
+ADMIN_DISABLED = _IS_PRODUCTION and (not os.getenv("ADMIN_PASSWORD") or ADMIN_PASSWORD == "admin123" or len(ADMIN_PASSWORD) < 12)
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///data/app.db")
 MIN_SCORE = float(os.getenv("MIN_SCORE", "0.48"))
 MIN_RERANK_SCORE = float(os.getenv("MIN_RERANK_SCORE", "0.01"))
@@ -119,58 +128,61 @@ def is_pure_greeting(text: str) -> Tuple[bool, str]:
         return True, "Glad to help! Let me know whenever you'd like to practice or have another query."
     return False, ""
 
-REFERENTIAL_FOLLOWUP_PATTERNS = [
-    re.compile(r'^(?:explain|elaborate|simplify|summarize|clarify|rephrase|repeat)\s*(?:again|more|this|that|further|it|simpler)?\b', re.IGNORECASE),
-    re.compile(r'^(?:give|show|provide|make|create|prepare)\s+(?:an?\s+)?(?:example|illustration|case|practical|(?:quick\s+|short\s+)?revision\s+notes|(?:summary\s+)?notes|flashcards)\b', re.IGNORECASE),
-    re.compile(r'^(?:quiz\s+me|test\s+me)\b', re.IGNORECASE),
+# Phrases that only make sense relative to the previous question ("what about 44ADA?", "is there any exception?").
+RELATIVE_FOLLOWUP_PATTERNS = [
     re.compile(r'^(?:what\s+about|how\s+about|and\s+what\s+about|what\s+if)\b', re.IGNORECASE),
-    re.compile(r'^(?:why\s+so|can\s+you\s+explain|tell\s+me\s+more|break\s+it\s+down)\b', re.IGNORECASE),
+    re.compile(r'^(?:why\s+so|tell\s+me\s+more|break\s+it\s+down)\b', re.IGNORECASE),
     re.compile(r'^(?:is\s+there\s+any\s+(?:exception|limit|proviso|condition))\b', re.IGNORECASE),
     re.compile(r'^(?:in\s+simple\s+words|in\s+layman\s+terms|more\s+details|continue)\b', re.IGNORECASE),
 ]
+# Command verbs that are follow-ups ONLY when they carry no topic of their own
+# ("explain again", "give an example") - "Explain AS 22" is a fresh question.
+COMMAND_FOLLOWUP_PATTERNS = [
+    re.compile(r'^(?:explain|elaborate|simplify|summari[sz]e|clarify|rephrase|repeat|can\s+you\s+explain)\b', re.IGNORECASE),
+    re.compile(r'^(?:give|show|provide|make|create|prepare)\s+(?:an?\s+)?(?:example|illustration|case|practical|(?:quick\s+|short\s+)?revision\s+notes|(?:summary\s+)?notes|flashcards)\b', re.IGNORECASE),
+    re.compile(r'^(?:quiz\s+me|test\s+me)\b', re.IGNORECASE),
+]
+REFERENTIAL_FOLLOWUP_PATTERNS = RELATIVE_FOLLOWUP_PATTERNS + COMMAND_FOLLOWUP_PATTERNS
+
+_ANAPHORA_WORDS = {"this", "that", "it", "these", "those", "above", "same", "previous", "last", "earlier"}
+_FOLLOWUP_FILLER_WORDS = _ANAPHORA_WORDS | {
+    "again", "more", "its", "further", "simpler", "simple", "simply", "please", "pls", "in", "words", "word",
+    "detail", "details", "detailed", "the", "once", "a", "an", "me", "with", "example", "examples",
+    "illustration", "illustrations", "for", "one", "bit", "little", "briefly", "brief", "short", "shorter",
+    "step", "by", "steps", "about", "what", "how", "if", "so", "why", "there", "any", "can", "could", "you",
+    "would", "will", "give", "show", "provide", "make", "create", "prepare", "notes", "note", "summary",
+    "revision", "quick", "flashcards", "quiz", "test", "tell", "break", "down", "explain", "elaborate",
+    "simplify", "summarize", "summarise", "clarify", "rephrase", "repeat", "continue", "layman", "terms",
+    "case", "practical", "answer", "point", "points", "your", "my", "and", "or", "of", "to", "on", "is",
+    "are", "do", "it's", "thing", "part", "properly", "clearly", "easy", "easier", "language", "hindi",
+    "english", "hinglish", "now", "ok", "okay", "yes", "no", "thanks", "thank",
+}
+
+
+def has_substantive_content(text: str) -> bool:
+    """True when the message names its own topic (a content word or a section/standard number)."""
+    tokens = re.findall(r"[a-z0-9]+", (text or "").lower())
+    return any(t not in _FOLLOWUP_FILLER_WORDS and (len(t) >= 3 or any(ch.isdigit() for ch in t)) for t in tokens)
+
 
 def is_referential_followup(text: str) -> bool:
     cleaned = (text or "").strip()
     words = cleaned.split()
     if not words or len(words) > 8:
         return False
-    return any(p.search(cleaned) for p in REFERENTIAL_FOLLOWUP_PATTERNS)
+    if any(p.search(cleaned) for p in RELATIVE_FOLLOWUP_PATTERNS):
+        return True
+    if any(p.search(cleaned) for p in COMMAND_FOLLOWUP_PATTERNS):
+        tokens = set(re.findall(r"[a-z0-9]+", cleaned.lower()))
+        if tokens & _ANAPHORA_WORDS:
+            return True
+        return not has_substantive_content(cleaned)
+    return False
 
-env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
-if os.path.exists(env_path):
-    try:
-        with open(env_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("GEMINI_API_KEY="):
-                    GEMINI_KEY = line.split("=", 1)[1].strip().strip('"').strip("'")
-                elif line.startswith("PINECONE_API_KEY="):
-                    PINECONE_KEY = line.split("=", 1)[1].strip().strip('"').strip("'")
-                elif line.startswith("PINECONE_INDEX_HOST="):
-                    PINECONE_HOST = line.split("=", 1)[1].strip().strip('"').strip("'")
-                elif line.startswith("PINECONE_NAMESPACE="):
-                    os.environ["PINECONE_NAMESPACE"] = line.split("=", 1)[1].strip().strip('"').strip("'")
-                elif line.startswith("PINECONE_NAMESPACE_PREFIX="):
-                    os.environ["PINECONE_NAMESPACE_PREFIX"] = line.split("=", 1)[1].strip().strip('"').strip("'")
-                elif line.startswith("LOCAL_RAG_FALLBACK="):
-                    os.environ["LOCAL_RAG_FALLBACK"] = line.split("=", 1)[1].strip().strip('"').strip("'")
-                elif line.startswith("ADMIN_PASSWORD="):
-                    ADMIN_PASSWORD = line.split("=", 1)[1].strip().strip('"').strip("'")
-                elif line.startswith("DB_PATH="):
-                    os.environ["DB_PATH"] = line.split("=", 1)[1].strip().strip('"').strip("'")
-                elif line.startswith("DATABASE_URL="):
-                    DATABASE_URL = line.split("=", 1)[1].strip().strip('"').strip("'")
-                elif line.startswith("MIN_SCORE="):
-                    MIN_SCORE = float(line.split("=", 1)[1].strip().strip('"').strip("'"))
-                elif line.startswith("PINECONE_TOP_K="):
-                    PINECONE_TOP_K = int(line.split("=", 1)[1].strip().strip('"').strip("'"))
-                elif line.startswith("RERANK_TOP_K="):
-                    RERANK_TOP_K = int(line.split("=", 1)[1].strip().strip('"').strip("'"))
-    except Exception:
-        pass
-
-# Initialize database
-db.init_db()
+# Initialize database (Postgres when DATABASE_URL is a postgres URL, otherwise local SQLite).
+# A failed init is logged, never fatal: answering questions does not depend on the database.
+_DB_READY = db.init_db()
+logger.info("Database initialised", backend=db.backend(), ok=_DB_READY)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -179,11 +191,26 @@ async def lifespan(app: FastAPI):
         await rate_limiter.init()
     except Exception as e:
         logger.error("Rate limiter initialization failed", error=str(e))
+    # Build/refresh the keyword (FTS5) index from the committed bundles in data/fts/.
+    # Render disks are ephemeral, so without this production would run dense-only retrieval.
+    try:
+        bundle_results = await asyncio.to_thread(hybrid_search.ensure_fts_bundles_loaded)
+        logger.info("FTS bundles ready", bundles=bundle_results, fts_rows=hybrid_search.fts_row_counts())
+    except Exception as e:
+        logger.error("FTS bundle load failed; keyword search may be empty", error=repr(e))
     yield
     try:
         await rate_limiter.close()
     except Exception as e:
         logger.info("Rate limiter close notice", error=str(e))
+    try:
+        await http_pool.close_shared_clients()
+    except Exception:
+        pass
+    try:
+        await asyncio.to_thread(db.close)  # flush queued chat-log writes
+    except Exception:
+        pass
 
 app = FastAPI(title="Excel AI Coach", version="2.0.0", lifespan=lifespan)
 
@@ -219,10 +246,19 @@ async def add_cache_control_headers(request, call_next):
 InMemoryRateLimiter = InMemoryFallbackLimiter
 chat_limiter = rate_limiter.fallback_limiter
 
+def _admin_key_matches(key: Optional[str]) -> bool:
+    return bool(key) and hmac.compare_digest(str(key).encode("utf-8"), ADMIN_PASSWORD.encode("utf-8"))
+
+
 def verify_admin(request: Request):
     """Enforces simple admin authentication via X-Admin-Key header."""
+    if ADMIN_DISABLED:
+        raise HTTPException(
+            status_code=503,
+            detail="Admin is disabled: set a strong ADMIN_PASSWORD (12+ characters, not the default) in the server environment.",
+        )
     key = request.headers.get("X-Admin-Key")
-    if not key or key != ADMIN_PASSWORD:
+    if not _admin_key_matches(key):
         raise HTTPException(status_code=401, detail="Unauthorized: Invalid Admin Key")
 
 # Initialize Cloud Vector Store, Local Fallback, Reranker, and AI Engine
@@ -351,7 +387,7 @@ async def serve_index():
 async def serve_admin(request: Request):
     """Serves the clean drag-and-drop Study Material Manager for teachers/institute."""
     admin_key = request.headers.get("X-Admin-Key")
-    if admin_key and admin_key != ADMIN_PASSWORD:
+    if admin_key and not _admin_key_matches(admin_key):
         raise HTTPException(status_code=401, detail="Unauthorized: Invalid Admin Key")
     admin_path = os.path.join(STATIC_DIR, "admin.html")
     if os.path.exists(admin_path):
@@ -431,7 +467,7 @@ async def _retrieve_and_rerank_context(
                 namespace=ns,
                 level=l_norm,
                 top_k=5,
-                db_path=db.get_db_path(),
+                db_path=hybrid_search.get_fts_db_path(),
                 meta=sub_metas[idx],
             )
             for idx, sq in enumerate(sub_qs)
@@ -519,7 +555,7 @@ async def _retrieve_and_rerank_context(
                 namespace=ns,
                 level=l_norm,
                 top_k=PINECONE_TOP_K,
-                db_path=db.get_db_path(),
+                db_path=hybrid_search.get_fts_db_path(),
                 meta=retrieval_meta,
             ),
             timeout=25.0,
@@ -707,6 +743,38 @@ def _log_chat_result(
         )
     except Exception as log_err:
         logger.warning("Chat log warning", error=str(log_err))
+
+_CALC_CHECK_SKIP_SOURCES = {"not_in_material", "circuit_breaker", "greeting", "clarification"}
+
+
+async def _check_calculations(
+    reply: str, source_mode: str, allow_tips: bool, allow_score_card: bool
+) -> Dict[str, Any]:
+    """Re-computes every arithmetic step in the answer; repairs wrong steps (one model call) or flags them."""
+    if source_mode in _CALC_CHECK_SKIP_SOURCES or not reply or reply == FALLBACK_DEMAND_MESSAGE:
+        return {"reply": reply, "errors_found": 0, "errors_remaining": 0, "corrected": False}
+
+    async def _llm_fix(system_instruction: str, prompt: str) -> str:
+        raw = await ai._call_llm(prompt, system_instruction=system_instruction, max_tokens=8192)
+        if raw == FALLBACK_DEMAND_MESSAGE:
+            return ""
+        fixed = clean_student_reply(raw, allow_tips=allow_tips, allow_score_card=allow_score_card)
+        return _sanitize_fallback_reply(fixed) if source_mode == "fallback" else fixed
+
+    try:
+        result = await calc_checker.verify_and_correct(reply, _llm_fix)
+    except Exception as e:
+        logger.warning("Calculation check failed; returning unchecked answer", error=str(e))
+        return {"reply": reply, "errors_found": 0, "errors_remaining": 0, "corrected": False}
+    if result["errors_found"]:
+        logger.info(
+            "Calculation check",
+            errors_found=result["errors_found"],
+            errors_remaining=result["errors_remaining"],
+            corrected=result["corrected"],
+        )
+    return result
+
 
 def _direct_shortcircuit_response(
     reply_text: str,
@@ -1098,6 +1166,11 @@ async def chat_endpoint(
                     search_query = anchor_text if is_bare_command(user_text) else f"{anchor_text} {user_text}".strip()
                     effective_text = user_text
                     logger.info("Follow-up anchored to substantive query", anchor=anchor_text[:50], followup=user_text)
+            elif has_substantive_content(user_text) and not is_bare_command(user_text):
+                # No earlier question to anchor to, but the message names its own topic
+                # ("what about section 44ADA?") -> answer it as a standalone question.
+                search_query = user_text
+                effective_text = user_text
             else:
                 # Step 3 of Query Resolution: No attachment + empty history -> ask concisely, ZERO RAG search, ZERO fallback banner
                 ask_msg = (
@@ -1167,11 +1240,40 @@ async def chat_endpoint(
                 stream_chunks, candidate_chunks, retrieval_errored, ai.circuit_breaker.current_state
             )
 
+            strict_refusal = source_mode == "fallback" and should_refuse_ungrounded(
+                effective_text,
+                l_norm,
+                route_info.get("scenario") or "CONCEPT_DOUBT",
+                route_info.get("mode", "single"),
+                bool(attachment_images or image_b64),
+            )
+            if strict_refusal:
+                source_mode = retrieval_mode = "not_in_material"
+                yield f"data: {json.dumps({'token': STRICT_NOT_IN_MATERIAL_MESSAGE})}\n\n"
+                done_ev_refusal = {
+                    "event": "done",
+                    "reply": STRICT_NOT_IN_MATERIAL_MESSAGE,
+                    "source_mode": source_mode,
+                    "retrieval_degraded": retrieval_degraded,
+                    "pdf_export": False,
+                    "pdf_target": pdf_target,
+                }
+                yield f"data: {json.dumps(done_ev_refusal)}\n\n"
+                yield f"data: {json.dumps({'event': 'meta', 'source_mode': source_mode, 'retrieval_mode': retrieval_mode, 'top_score': round(top_score, 4), 'retrieval_degraded': retrieval_degraded})}\n\n"
+                _log_chat_result(
+                    c_norm, l_norm, user_text or search_query, STRICT_NOT_IN_MATERIAL_MESSAGE, source_mode,
+                    top_score, retrieval_ok, "none", start_t, stream_chunks, retrieval_mode,
+                )
+                return
+
+            banner_sent = False
             if stream_chunks:
                 yield f"data: {json.dumps({'event': 'status', 'message': f'Found {len(stream_chunks)} relevant excerpts. Formulating answer...'})}\n\n"
             elif source_mode == "fallback":
+                banner_sent = True
                 yield f"data: {json.dumps({'token': FALLBACK_BANNER})}\n\n"
 
+            stream_outcome: Dict[str, Any] = {}
             collected_tokens = []
             try:
                 async for token in ai.stream_response(
@@ -1185,7 +1287,18 @@ async def chat_endpoint(
                     route_info=route_info,
                     images_list=attachment_images,
                     pyq_exemplars=pyq_exemplars,
+                    outcome=stream_outcome,
                 ):
+                    outcome_src = stream_outcome.get("source")
+                    if outcome_src == "not_in_material" and source_mode != "not_in_material":
+                        source_mode = retrieval_mode = "not_in_material"
+                    elif outcome_src == "fallback" and source_mode in ("material", "partial"):
+                        # Excerpts were retrieved but judged unrelated (NOT_IN_MATERIAL): the answer is
+                        # general knowledge and must carry the banner like any other fallback.
+                        source_mode = retrieval_mode = "fallback"
+                    if source_mode == "fallback" and not banner_sent:
+                        banner_sent = True
+                        yield f"data: {json.dumps({'token': FALLBACK_BANNER})}\n\n"
                     collected_tokens.append(token)
                     yield f"data: {json.dumps({'token': token})}\n\n"
             except Exception as stream_err:
@@ -1199,6 +1312,10 @@ async def chat_endpoint(
             )
             if source_mode == "fallback":
                 cleaned = _sanitize_fallback_reply(cleaned)
+            if calc_checker.enabled() and source_mode not in _CALC_CHECK_SKIP_SOURCES and calc_checker.find_calculation_errors(cleaned):
+                yield f"data: {json.dumps({'event': 'status', 'message': 'Re-checking calculations...'})}\n\n"
+                calc_result = await _check_calculations(cleaned, source_mode, allow_tips, allow_score_card)
+                cleaned = calc_result["reply"]
             if (
                 source_mode == "fallback"
                 and cleaned != FALLBACK_DEMAND_MESSAGE
@@ -1293,11 +1410,20 @@ async def chat_endpoint(
             detail="The AI is busy right now. Please try again in a moment.",
         )
 
+    res_source = res.get("source")
+    if res_source == "not_in_material":
+        source_mode = retrieval_mode = "not_in_material"
+    elif res_source == "fallback" and source_mode in ("material", "partial"):
+        # Excerpts were retrieved but the model judged them unrelated (NOT_IN_MATERIAL) and answered
+        # from general knowledge: label and banner it as fallback instead of presenting it as material.
+        source_mode = retrieval_mode = "fallback"
+
     cleaned_reply = clean_student_reply(
         res["reply"], allow_tips=allow_tips, allow_score_card=allow_score_card
     )
     if source_mode == "fallback":
         cleaned_reply = _sanitize_fallback_reply(cleaned_reply)
+    cleaned_reply = (await _check_calculations(cleaned_reply, source_mode, allow_tips, allow_score_card))["reply"]
 
     _log_chat_result(
         c_norm, l_norm, user_text or search_query, cleaned_reply, source_mode,
@@ -1841,10 +1967,15 @@ async def health_check():
     """Returns service health status and current process memory usage via psutil."""
     proc = psutil.Process(os.getpid())
     mem = proc.memory_info()
+    fts_rows = hybrid_search.fts_row_counts()
+    database = await asyncio.to_thread(db.ping)
     return {
         "status": "ok",
+        "database": database,
         "cloud_vector_db": "Pinecone Serverless (AWS)",
-        "ai_model": "Google Gemini 1.5 Flash (Live)",
+        "ai_models": list(ai.models),
+        "keyword_index_rows": fts_rows,
+        "keyword_index_ok": sum(fts_rows.values()) > 0,
         "reranker": reranker.model_name,
         "memory": {
             "rss_mb": round(mem.rss / 1024 / 1024, 2),

@@ -8,6 +8,8 @@ from app import app, chat_limiter, ADMIN_PASSWORD
 from cloud_vector_store import CloudVectorStore
 from ai_service import AIService
 
+# These tests exercise the general-knowledge fallback path, so strict CA Inter grounding is turned off.
+@patch.dict(os.environ, {"STRICT_GROUNDING_LEVELS": "none"})
 class Phase1Tests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
@@ -57,7 +59,7 @@ class Phase1Tests(unittest.TestCase):
         with patch("app.cloud_store.query", new_callable=AsyncMock, return_value=[]), \
              patch("app.ai.get_response", new_callable=AsyncMock) as mock_get_resp:
             mock_get_resp.side_effect = Exception("All Gemini models exhausted")
-            res = self.client.post("/api/chat", data={"message": "Hello"})
+            res = self.client.post("/api/chat", data={"message": "Explain the concept of materiality in an audit"})
             self.assertEqual(res.status_code, 503)
             self.assertEqual(res.json().get("detail"), "The AI is busy right now. Please try again in a moment.")
 
@@ -74,7 +76,12 @@ class Phase1Tests(unittest.TestCase):
 
         # Candidate models order
         ai = AIService(api_key="test")
-        self.assertEqual(set(ai.CANDIDATE_MODELS), {"gemini-flash-lite-latest", "gemini-flash-latest", "gemini-pro-latest"})
+        # Pinned, explicit answer models first; Flash-Lite (wrong on a 44AD computation) only as last resort.
+        from ai_service import DEFAULT_GEMINI_MODELS
+        if not os.getenv("GEMINI_MODELS"):
+            self.assertEqual(ai.CANDIDATE_MODELS, DEFAULT_GEMINI_MODELS)
+        self.assertNotEqual(ai.CANDIDATE_MODELS[0], "gemini-flash-lite-latest")
+        self.assertEqual(ai.CANDIDATE_MODELS[-1], "gemini-flash-lite-latest")
 
     def test_sqlite_db_operations(self):
         # Database operations
