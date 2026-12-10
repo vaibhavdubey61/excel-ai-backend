@@ -46,9 +46,26 @@ def _fusion_weight() -> float:
         return 1.0
 
 
+def _rerank_batch_size() -> int:
+    try:
+        return max(1, int(os.getenv("RERANK_BATCH_SIZE", "16")))
+    except ValueError:
+        return 16
+
+
 def _run_local_rerank_bounded(ranker, req):
+    """Scores passages in small batches. FlashRank otherwise runs every window through ONNX in a
+    single batch, and attention memory grows with batch x 512^2: 76 windows peaked at ~330 MB,
+    which crashed the 512 MB Render instance. Scores are per-passage, so batching changes nothing."""
+    passages = list(req.passages or [])
+    size = _rerank_batch_size()
     with _RERANK_THREAD_SEMAPHORE:
-        return ranker.rerank(req)
+        if len(passages) <= size:
+            return ranker.rerank(req)
+        out = []
+        for i in range(0, len(passages), size):
+            out.extend(ranker.rerank(type(req)(query=req.query, passages=passages[i:i + size])))
+        return out
 
 
 DEFAULT_WINDOW_SIZE = 1000
