@@ -18,6 +18,7 @@ Controlled via environment variables:
 """
 
 import os
+import sys
 import asyncio
 import threading
 import re
@@ -46,6 +47,30 @@ def _fusion_weight() -> float:
         return 1.0
 
 
+def _load_malloc_trim():
+    """glibc keeps freed heap pages after large ONNX batches; malloc_trim(0) hands them back to the
+    OS so RSS does not ratchet up request after request on the 512 MB Render instance."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes
+
+        return ctypes.CDLL("libc.so.6").malloc_trim
+    except Exception:
+        return None
+
+
+_MALLOC_TRIM = _load_malloc_trim()
+
+
+def _release_memory() -> None:
+    if _MALLOC_TRIM is not None:
+        try:
+            _MALLOC_TRIM(0)
+        except Exception:
+            pass
+
+
 def _rerank_batch_size() -> int:
     try:
         return max(1, int(os.getenv("RERANK_BATCH_SIZE", "16")))
@@ -60,12 +85,15 @@ def _run_local_rerank_bounded(ranker, req):
     passages = list(req.passages or [])
     size = _rerank_batch_size()
     with _RERANK_THREAD_SEMAPHORE:
-        if len(passages) <= size:
-            return ranker.rerank(req)
-        out = []
-        for i in range(0, len(passages), size):
-            out.extend(ranker.rerank(type(req)(query=req.query, passages=passages[i:i + size])))
-        return out
+        try:
+            if len(passages) <= size:
+                return ranker.rerank(req)
+            out = []
+            for i in range(0, len(passages), size):
+                out.extend(ranker.rerank(type(req)(query=req.query, passages=passages[i:i + size])))
+            return out
+        finally:
+            _release_memory()
 
 
 DEFAULT_WINDOW_SIZE = 1000
